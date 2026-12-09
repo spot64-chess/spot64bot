@@ -275,6 +275,31 @@ class GitHub:
                 {"id": pr.node_id},
             )
 
+    def mergeable_now(self, pr: Pull) -> bool:
+        """True when GitHub reports the pull request mergeable at this exact head.
+
+        GitHub refuses auto-merge for such a pull request ("clean status"), as
+        when Gate finished before the review. GitHub reports "unknown" for a few
+        seconds while it recomputes, so wait that out first. Pull requests with
+        failing optional checks ("unstable") are left for a maintainer.
+        """
+        for delay in (0, 2, 4):
+            time.sleep(delay)
+            current = object_dict(self.request("GET", f"/repos/{pr.repo}/pulls/{pr.number}"))
+            if current.get("mergeable_state") != "unknown":
+                break
+        return (
+            current.get("mergeable_state") in ("clean", "has_hooks")
+            and object_dict(current["head"]).get("sha") == pr.head
+        )
+
+    def merge(self, pr: Pull) -> None:
+        self.request(
+            "PUT",
+            f"/repos/{pr.repo}/pulls/{pr.number}/merge",
+            {"merge_method": "squash", "sha": pr.head},
+        )
+
     def reviewers(self, pr: Pull, owners: tuple[str, ...]) -> None:
         users = [o[1:] for o in owners if "/" not in o and o[1:].casefold() != pr.author.casefold()]
         teams = [o.split("/", 1)[1] for o in owners if o.startswith("@spot64-chess/")]

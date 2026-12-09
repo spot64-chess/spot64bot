@@ -360,6 +360,81 @@ def test_proxy_exact_status_and_merge_guards(tmp_path: Path) -> None:
             proxy.execute(data)
 
 
+@pytest.fixture
+def no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("bot.github.time.sleep", lambda seconds: None)
+
+
+class CleanGitHub(FakeGitHub):
+    """GitHub refusing auto-merge because the pull request is already mergeable."""
+
+    def __init__(self, cfg: Config, pr: dict[str, object], state: str, head: str) -> None:
+        super().__init__(cfg, pr)
+        self.states, self.current_head = state.split(","), head
+
+    def request(self, method: str, path: str, data: object = None, *, token: str = "") -> object:
+        if path == "/graphql":
+            self.writes.append((path, data))
+            return {"data": {"enablePullRequestAutoMerge": None}, "errors": [{"type": "x"}]}
+        if method == "GET":
+            state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+            return {"mergeable_state": state, "head": {"sha": self.current_head}}
+        return super().request(method, path, data, token=token)
+
+
+@pytest.mark.parametrize(
+    "state,head,merged",
+    [
+        ("clean", HEAD, True),
+        ("unknown,unknown,clean", HEAD, True),
+        ("has_hooks", HEAD, True),
+        ("unstable", HEAD, False),
+        ("unknown", HEAD, False),
+        ("blocked", HEAD, False),
+        ("clean", OLD, False),
+    ],
+)
+@pytest.mark.usefixtures("no_sleep")
+def test_enable_merges_directly_only_when_clean_at_the_same_head(
+    tmp_path: Path, state: str, head: str, merged: bool
+) -> None:
+    cfg = config(tmp_path)
+    gh = CleanGitHub(cfg, raw(), state, head)
+    proxy = Proxy(cfg, gh, Audit(tmp_path / "audit"))
+    merge = (f"/repos/{REPO}/pulls/1/merge", {"merge_method": "squash", "sha": HEAD})
+    if merged:
+        proxy.execute(rpc("enable"))
+        assert gh.writes[-1] == merge
+        rows = [(r["operation"], r["outcome"]) for r in proxy.audit.tail()[:3]]
+        assert rows == [("enable", "success"), ("merge", "success"), ("merge", "attempt")]
+    else:
+        with pytest.raises(ValueError, match="GraphQL"):
+            proxy.execute(rpc("enable"))
+        assert merge not in gh.writes
+    gh.obs["should_fix_pending"] = True
+    before = len(gh.writes)
+    with pytest.raises(PermissionError):
+        proxy.execute(rpc("enable"))
+    assert len(gh.writes) == before
+
+
+class RefusedMergeGitHub(CleanGitHub):
+    def request(self, method: str, path: str, data: object = None, *, token: str = "") -> object:
+        if method == "PUT":
+            raise ValueError("409 head moved")
+        return super().request(method, path, data, token=token)
+
+
+@pytest.mark.usefixtures("no_sleep")
+def test_refused_direct_merge_is_audited(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    proxy = Proxy(cfg, RefusedMergeGitHub(cfg, raw(), "clean", HEAD), Audit(tmp_path / "audit"))
+    with pytest.raises(ValueError, match="409"):
+        proxy.execute(rpc("enable"))
+    rows = [(r["operation"], r["outcome"]) for r in proxy.audit.tail()[:3]]
+    assert rows == [("enable", "failure"), ("merge", "failure"), ("merge", "attempt")]
+
+
 @pytest.mark.parametrize("fork,association", [(True, "OWNER"), (False, "CONTRIBUTOR")])
 def test_outsider_read_only_status_at_proxy(tmp_path: Path, fork: bool, association: str) -> None:
     cfg = config(tmp_path)
