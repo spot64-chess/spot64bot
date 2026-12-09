@@ -526,6 +526,16 @@ def build_receipt(
     return receipt, problems + inspection.problems
 
 
+def item_text(text: str) -> str:
+    """One review item as safe Markdown.
+
+    "@" becomes "＠" so no user or team is pinged, "<" becomes "＜" so no item can
+    open or close the comment's collapsed sections, and line breaks become spaces
+    so no item can start a code block. Inside and outside code spans alike.
+    """
+    return " ".join(text.split()).replace("@", "＠").replace("<", "＜")
+
+
 def comment(
     job: Job,
     model: str,
@@ -535,42 +545,68 @@ def comment(
     receipt: dict[str, object],
     outside: bool,
 ) -> str:
-    parts = ["## Review under spot64-chess/.github review-procedure.md"]
-    for key, title in zip(
-        SECTIONS,
-        (
-            "Blocking",
-            "Should fix",
-            "Issues closed but not fully met",
-            "Suggestions",
-            "Checked and fine",
-            "Checks run",
-            "Limitations",
-        ),
-        strict=True,
-    ):
+    def items(key: str) -> list[str]:
         entries = result[key]
         assert isinstance(entries, list)
-        # Never ping GitHub users/teams, regardless of what the model emits.
-        parts += [
-            f"### {title}",
-            "\n".join("- " + str(s).replace("@", "＠") for s in entries) or "None",
-        ]
-    parts += [
-        "---",
-        f"Spot64-Review: {procedure}",
-        f"Reviewed-head: {job.head}",
-        f"Verdict: {result['verdict']}",
-        f"Reviewer: Spot64Bot, {model}; author model: {author_model}; fresh session: yes",
+        return ["- " + item_text(str(s)) for s in entries]
+
+    def collapsed(title: str, body: str) -> list[str]:
+        return [f"<details><summary>{title}</summary>", body, "</details>"]
+
+    titles = dict(
+        zip(
+            SECTIONS,
+            (
+                "Blocking",
+                "Should fix",
+                "Issues closed but not fully met",
+                "Suggestions",
+                "Checked and fine",
+                "Checks run",
+                "Limitations",
+            ),
+            strict=True,
+        )
+    )
+    counted = SECTIONS[:4]
+    link = f"https://github.com/spot64-chess/.github/blob/{procedure}/review-procedure.md"
+    parts = [
+        f"## Spot64Bot review: {result['verdict']}",
+        f"Reviewed `{job.head[:7]}` under the [organisation review procedure]({link}) "
+        f"(`{procedure[:7]}`) · {model} · author model: {author_model}",
     ]
     if outside:
         parts.append("Read-only outside-contributor review: no code execution or auto-merge.")
-    # Collapsed: the receipt is long, and nothing reads it back from the comment.
-    parts += [
-        "<details><summary>Review receipt (JSON)</summary>",
+    parts.append(
+        "| " + " | ".join(titles[k] for k in counted) + " |\n"
+        "|" + "---|" * len(counted) + "\n"
+        "| " + " | ".join(str(len(items(k))) for k in counted) + " |"
+    )
+    # Findings that need action stay open, and only when there are any.
+    for key in SECTIONS[:3]:
+        if entries := items(key):
+            parts += [f"### {titles[key]}", "\n".join(entries)]
+    for key in SECTIONS[3:]:
+        if entries := items(key):
+            parts += collapsed(f"{titles[key]} ({len(entries)})", "\n".join(entries))
+    # The receipt is long, and nothing reads it back from the comment.
+    parts += collapsed(
+        "Review receipt (JSON)",
         "```json\n"
         + json.dumps(receipt, ensure_ascii=True, indent=2).replace("@", "\\u0040")
         + "\n```",
-        "</details>",
-    ]
+    )
+    parts += collapsed(
+        "Audit record",
+        "\n".join(
+            (
+                "```text",
+                f"Spot64-Review: {procedure}",
+                f"Reviewed-head: {job.head}",
+                f"Verdict: {result['verdict']}",
+                f"Reviewer: Spot64Bot, {model}; author model: {author_model}; fresh session: yes",
+                "```",
+            )
+        ),
+    )
     return "\n\n".join(parts)
