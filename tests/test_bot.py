@@ -1963,7 +1963,7 @@ def test_review_comment_keeps_findings_open_and_collapses_the_rest(verdict: str)
     job = Job(1, REPO, 7, HEAD, "review", 1)
     body = comment(job, "m/model", "unknown", BASE, result, {"x": 1}, outside=True)
     lines = body.splitlines()
-    assert lines[0] == f"## Spot64Bot review: {verdict}"
+    assert lines[0] == "## Spot64Bot review: " + ("PASS" if verdict == "pass" else "FAIL")
     assert f"`{HEAD[:7]}`" in lines[2] and f"blob/{BASE}/review-procedure.md" in lines[2]
     blocking = "1" if verdict == "blocking" else "0"
     assert f"| {blocking} | 1 | 1 | 2 |" in body

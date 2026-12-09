@@ -571,7 +571,7 @@ def comment(
     counted = SECTIONS[:4]
     link = f"https://github.com/spot64-chess/.github/blob/{procedure}/review-procedure.md"
     parts = [
-        f"## Spot64Bot review: {result['verdict']}",
+        f"## Spot64Bot review: {'PASS' if result['verdict'] == 'pass' else 'FAIL'}",
         f"Reviewed `{job.head[:7]}` under the [organisation review procedure]({link}) "
         f"(`{procedure[:7]}`) · {model} · author model: {author_model}",
     ]
