@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import FrameType
 from typing import Any
 
+from .approvals import approval_reasons
 from .config import Config
 from .isolation import review_identity
 from .policy import Pull, decide, object_dict, objects
@@ -25,11 +26,11 @@ from .review import (
     RateLimited,
     ReviewError,
     Worktrees,
+    attributed_model,
     build_receipt,
     comment,
     invoke,
     model_order,
-    named_models,
     parse_verdict,
     review_prompt,
 )
@@ -100,6 +101,28 @@ class Worker:
                 self.call(job, "enable")
             elif current.auto_merge:
                 self.call(job, "disable")
+        if bound and self.config.approvals_enabled and obs["owned"] is True:
+            reasons = approval_reasons(
+                current,
+                expected=job.head,
+                trusted=self.config.trusted,
+                enabled=self.config.approvals_enabled,
+                bound=bound,
+                classes=self.config.approval_classes,
+                observations=obs,
+                models=self.config.models,
+                machine_login=self.config.approval_login,
+            )
+            if not reasons:
+                approval = object_dict(self.call(job, "approve"))
+                if approval["outcome"] in ("success", "already approved"):
+                    self.queue.decision(job, ("code-owner approved; maintainer merges manually",))
+                    return
+                denied = approval.get("reasons")
+                if not isinstance(denied, list) or not denied:
+                    raise ReviewError("invalid approval refusal")
+                reasons = tuple(str(r) for r in denied)
+            self.queue.decision(job, reasons)
         if request_owners and obs["owned"] and self.queue.owners_once(job):
             self.call(
                 job,
@@ -142,7 +165,7 @@ class Worker:
             + "\n".join(str(object_dict(c["commit"]).get("message", "")) for c in commits)
         )
         models = model_order(self.config.models, author_text)
-        author_model = next(iter(named_models(self.config.models, author_text)), "unknown")
+        author_model = attributed_model(self.config.models, author_text)
         issues = []
         linked = set()
         for match in re.finditer(
@@ -204,11 +227,15 @@ class Worker:
             verdict_label = str(result["verdict"])
             if result["should_fix"]:
                 verdict_label += "; should-fix"
+            description = (
+                f"{verdict_label} (procedure {str(procedure['commit'])[:7]}); "
+                f"pr={job.number}; author={author_model}; reviewer={model}"
+            )
             self.call(
                 job,
                 "status",
                 state=state,
-                description=f"{verdict_label} (procedure {str(procedure['commit'])[:7]})",
+                description=description,
                 url=url,
             )
             try:

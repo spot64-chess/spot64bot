@@ -25,6 +25,11 @@ app_login = "spot64bot[bot]"
 [fix_rounds]
 enabled = false
 
+[approvals]
+enabled = false
+allowed_classes = ["dependency-updates"] # remove to withdraw this class
+machine_login = "" # separate maintainers-team machine account; required when enabled
+
 # Enable only after the corresponding ruleset requires this App's review status.
 [binding."spot64-chess/.github"]
 bound = false

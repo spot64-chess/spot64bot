@@ -109,6 +109,28 @@ def named_models(models: tuple[str, ...], author_text: str) -> tuple[str, ...]:
     return tuple(m for m in models if normalize(m.split("/")[-1]) in author)
 
 
+def attributed_model(models: tuple[str, ...], author_text: str) -> str:
+    """Require explicit, unambiguous author attribution, not a model mentioned in prose."""
+    mentioned = named_models(models, author_text)
+    if len(mentioned) != 1:
+        return "unknown"
+    candidate = mentioned[0]
+    declarations = re.findall(
+        r"^(?:Author model:|Authored by|Written by)[ \t]+(.+?)[ \t]*$",
+        author_text,
+        flags=re.I | re.M,
+    )
+    aliases = {
+        re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")
+        for name in (candidate, candidate.split("/")[-1])
+    }
+    if declarations and all(
+        re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-") in aliases for name in declarations
+    ):
+        return candidate
+    return "unknown"
+
+
 def model_order(models: tuple[str, ...], author_text: str) -> tuple[str, ...]:
     used = named_models(models, author_text)
     return tuple(sorted(models, key=lambda model: model in used))

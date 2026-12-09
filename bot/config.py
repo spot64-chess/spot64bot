@@ -37,6 +37,9 @@ class Config:
     review_user: str = ""
     workspace: Path | None = None
     bound: frozenset[str] = frozenset()
+    approvals_enabled: bool = False
+    approval_classes: frozenset[str] = frozenset()
+    approval_login: str = ""
 
     @property
     def work_root(self) -> Path:
@@ -71,6 +74,18 @@ class Config:
         bound = frozenset(
             repo for repo, value in binding.items() if object_dict(value)["bound"] is True
         )
+        approvals = object_dict(data.get("approvals", {}))
+        enabled = approvals.get("enabled", False)
+        classes = approvals.get("allowed_classes", [])
+        login = approvals.get("machine_login", "")
+        if (
+            type(enabled) is not bool
+            or not isinstance(classes, list)
+            or any(c != "dependency-updates" for c in classes)
+            or not isinstance(login, str)
+            or (enabled and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", login))
+        ):
+            raise ValueError("invalid approvals configuration")
         models = strings("models")
         if not models:
             raise ValueError("at least one model required")
@@ -103,6 +118,9 @@ class Config:
             str(data.get("review_user", "")),
             Path(data["workspace"]).expanduser().resolve() if "workspace" in data else None,
             bound,
+            enabled,
+            frozenset(classes),
+            login,
         )
 
 

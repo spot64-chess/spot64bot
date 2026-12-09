@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,12 +20,13 @@ from pathlib import Path
 from typing import Any
 from urllib.request import ProxyHandler, Request, build_opener
 
+from .approvals import approval_reasons, model_evidence
 from .config import Config, scrubbed_env
 from .github import GitHub, NoRedirect
 from .policy import Pull, decide, object_dict
 
 SHA = re.compile(r"[0-9a-f]{40}")
-WRITES = frozenset({"comment", "status", "enable", "disable", "owners", "push"})
+WRITES = frozenset({"comment", "status", "enable", "disable", "owners", "push", "approve"})
 READS = frozenset({"pull", "observations", "procedure", "files", "commits", "issue", "audit_tail"})
 
 
@@ -113,8 +115,12 @@ class Client:
 
 
 class Proxy:
-    def __init__(self, config: Config, github: GitHub, audit: Audit) -> None:
+    def __init__(
+        self, config: Config, github: GitHub, audit: Audit, approval_token: str = ""
+    ) -> None:
         self.config, self.github, self.audit = config, github, audit
+        self._approval_token = approval_token
+        self._approval_lock = threading.Lock()
 
     def execute(self, data: dict[str, object]) -> object:
         op, repo = str(data["op"]), str(data["repo"])
@@ -148,6 +154,11 @@ class Proxy:
             raise PermissionError("invalid reviewed head")
         self.audit.record(op, repo, number, head, "attempt")
         try:
+            if op == "approve":
+                with self._approval_lock:
+                    outcome = self.approve(repo, number, head)
+                self.audit.record(op, repo, number, head, str(outcome["outcome"]))
+                return outcome
             if pr.head != head:
                 if op == "disable":
                     # A late synchronize event must not disable the newer head.
@@ -217,6 +228,96 @@ class Proxy:
         except Exception:
             self.audit.record(op, repo, number, head, "failure")
             raise
+
+    def approve(self, repo: str, number: int, head: str) -> dict[str, object]:
+        config = self.config
+
+        def refused(reasons: tuple[str, ...]) -> dict[str, object]:
+            return {"outcome": "refused", "reasons": list(reasons)}
+
+        if not config.approvals_enabled:
+            return refused(("approvals disabled",))
+        if not self._approval_token:
+            return refused(("missing machine account token",))
+        if not config.approval_login:
+            return refused(("machine account login not configured",))
+
+        def inspect(pr: Pull, raw: dict[str, object]) -> tuple[dict[str, object], tuple[str, ...]]:
+            try:
+                obs = self.github.observations(pr, raw)
+            except (ValueError, KeyError, TypeError, OSError):
+                return {}, ("GitHub approval observations unavailable or incomplete",)
+            reasons = approval_reasons(
+                pr,
+                expected=head,
+                trusted=config.trusted,
+                enabled=config.approvals_enabled,
+                bound=repo in config.bound,
+                classes=config.approval_classes,
+                observations=obs,
+                models=config.models,
+                machine_login=config.approval_login,
+            )
+            return obs, reasons
+
+        raw = self.github.pull(repo, number)
+        pr = Pull.from_api(repo, raw)
+        if pr.head != head:
+            return refused(("head changed",))
+        obs, reasons = inspect(pr, raw)
+        if reasons:
+            return refused(reasons)
+        if obs.get("machine_approved") is True:
+            return {"outcome": "already approved"}
+        try:
+            reasons = self.github.approval_files(pr, raw)
+        except (ValueError, KeyError, TypeError, OSError):
+            return refused(("changed-file classification or CODEOWNERS unavailable",))
+        if reasons:
+            return refused(reasons)
+        # Author/body/base and head can move during classification. Re-read
+        # the mutable facts and checks; never use the service's observations.
+        fresh = self.github.pull(repo, number)
+        current = Pull.from_api(repo, fresh)
+        if current != pr or fresh["changed_files"] != raw["changed_files"]:
+            return refused(("PR changed during approval check",))
+        obs, reasons = inspect(current, fresh)
+        if reasons:
+            return refused(reasons)
+        if obs.get("machine_approved") is True:
+            return {"outcome": "already approved"}
+        evidence = model_evidence(str(obs["review_description"]), config.models, number)
+        assert evidence is not None
+        from .review import attributed_model
+
+        commits = self.github.pages(repo, f"pulls/{number}/commits")
+        if len(commits) != int(str(fresh.get("commits", -1))):
+            return refused(("author model commit inventory incomplete",))
+        author_text = (
+            current.body
+            + "\n"
+            + "\n".join(str(object_dict(c["commit"]).get("message", "")) for c in commits)
+        )
+        if attributed_model(config.models, author_text) != evidence[0]:
+            return refused(("author model unknown, ambiguous or changed",))
+        if not self.github.machine_member():
+            return refused(("machine account is not an active maintainers-team member",))
+        final = Pull.from_api(repo, self.github.pull(repo, number))
+        if final != current:
+            return refused(("PR changed during approval check",))
+        body = (
+            "Spot64Bot code-owner approval (dependency-updates class).\n\n"
+            "- Bound repository; trusted author; open, non-draft, same-repository PR into main.\n"
+            f"- Gate and Spot64Bot review passed on `{head}`.\n"
+            f"- Recorded author model: `{evidence[0]}`; "
+            f"fresh reviewer: `{evidence[1]}` (different).\n"
+            "- No outstanding Should-fix or requested changes.\n"
+            "- Every changed file is a lock refresh or patch-level dependency bump.\n"
+            "- All paths are exclusively maintainers-team owned; no excluded paths.\n"
+            "- Approval account is an active maintainers-team member."
+        )
+        self.github.approve(final, body, self._approval_token)
+        return {"outcome": "success"}
 
     def push(self, pr: Pull, commit: str, observations: dict[str, object]) -> None:
         if (
@@ -360,7 +461,7 @@ def handler(proxy: Proxy, key: str) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-def run_proxy(config: Config, key: str, private_key: Path) -> None:
-    proxy = Proxy(config, GitHub(config, private_key), Audit(config.audit_path))
+def run_proxy(config: Config, key: str, private_key: Path, approval_token: str = "") -> None:
+    proxy = Proxy(config, GitHub(config, private_key), Audit(config.audit_path), approval_token)
     with ThreadingHTTPServer(("127.0.0.1", config.proxy_port), handler(proxy, key)) as server:
         server.serve_forever()

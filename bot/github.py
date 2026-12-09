@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import subprocess
 import threading
 import time
@@ -135,19 +136,111 @@ class GitHub:
         )
         reviews = self.pages(pr.repo, f"pulls/{pr.number}/reviews")
         latest: dict[str, str] = {}
+        machine_states: set[str] = set()
         for item in reviews:
             state = str(item["state"])
-            if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
-                latest[str(object_dict(item["user"])["login"])] = state
+            if state not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                continue
+            login = str(object_dict(item["user"])["login"]).casefold()
+            latest[login] = state
+            # Dismissal is a maintainer veto for this exact head. An older
+            # approval or dismissal cannot be erased by a later review.
+            if login == self.config.approval_login.casefold() and item.get("commit_id") == pr.head:
+                machine_states.add(state)
         return {
             "gate": bool(gate) and all(c["conclusion"] == "success" for c in gate),
             "review": own_review and review.get("state") == "success",
             "review_state": review.get("state") if own_review else None,
             "should_fix_pending": own_review and "; should-fix" in str(review.get("description")),
+            "review_description": review.get("description") if own_review else None,
+            "machine_approved": "APPROVED" in machine_states,
+            "machine_dismissed": "DISMISSED" in machine_states,
             "owned": owned,
             "owners": list(owners),
             "changes_requested": "CHANGES_REQUESTED" in latest.values(),
         }
+
+    def approval_files(self, pr: Pull, data: dict[str, object]) -> tuple[str, ...]:
+        from .approvals import file_reasons
+
+        files = self.pages(pr.repo, f"pulls/{pr.number}/files")
+        if len(files) != int(str(data["changed_files"])):
+            return ("incomplete changed-file inventory",)
+        comparison = object_dict(self.get(pr.repo, f"compare/{pr.base_sha}...{pr.head}?per_page=1"))
+        merged = str(object_dict(comparison["merge_base_commit"])["sha"])
+        if not re.fullmatch(r"[0-9a-f]{40}", merged):
+            return ("unknown merge base",)
+        # The PR files endpoint is mutable. Cross-check it with the pinned
+        # comparison (GitHub caps its file list at 300; refuse incomplete data).
+        pinned = objects(comparison["files"])
+        identity = ("filename", "status", "sha", "previous_filename")
+        if {tuple(f.get(k) for k in identity) for f in pinned} != {
+            tuple(f.get(k) for k in identity) for f in files
+        } or len(pinned) != len(files):
+            return ("changed-file inventory differs from pinned comparison",)
+        source = None
+        for path in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"):
+            source = self.contents(pr.repo, path, pr.base_sha)
+            if source is not None:
+                break
+
+        def versions(path: str) -> tuple[str | None, str | None]:
+            return self.contents(pr.repo, path, merged), self.contents(pr.repo, path, pr.head)
+
+        reasons = file_reasons(files, source or "", versions)
+        if reasons:
+            return reasons
+        # A mode change can turn an apparently allowable lock file into a
+        # symlink or executable. Verify both pinned Git trees, not contents API
+        # symlink dereferencing.
+        paths = {str(f["filename"]) for f in files}
+        for sha in (merged, pr.head):
+            commit = object_dict(self.get(pr.repo, f"git/commits/{sha}"))
+            tree_sha = str(object_dict(commit["tree"])["sha"])
+            if not re.fullmatch(r"[0-9a-f]{40}", tree_sha):
+                return ("unknown file tree",)
+            tree = object_dict(self.get(pr.repo, f"git/trees/{tree_sha}?recursive=1"))
+            if tree.get("truncated") is not False:
+                return ("incomplete file modes",)
+            regular = {
+                item["path"]
+                for item in objects(tree["tree"])
+                if item.get("type") == "blob" and item.get("mode") == "100644"
+            }
+            if not paths <= regular:
+                return ("changed paths not regular non-executable files",)
+        return ()
+
+    def machine_member(self) -> bool:
+        login = quote(self.config.approval_login, safe="")
+        try:
+            membership = object_dict(
+                self.request("GET", f"/orgs/spot64-chess/teams/maintainers/memberships/{login}")
+            )
+        except HTTPError as exc:
+            if exc.code == 404:
+                return False
+            raise
+        return membership.get("state") == "active"
+
+    def approve(self, pr: Pull, body: str, token: str) -> None:
+        if not token:
+            raise PermissionError("missing machine account token")
+        result = object_dict(
+            self.request(
+                "POST",
+                f"/repos/{pr.repo}/pulls/{pr.number}/reviews",
+                {"event": "APPROVE", "commit_id": pr.head, "body": body},
+                token=token,
+            )
+        )
+        if (
+            str(object_dict(result["user"])["login"]).casefold()
+            != self.config.approval_login.casefold()
+            or result.get("commit_id") != pr.head
+            or result.get("state") != "APPROVED"
+        ):
+            raise ValueError("unexpected approval identity, head or state")
 
     def graphql(self, query: str, variables: dict[str, object]) -> None:
         result = object_dict(

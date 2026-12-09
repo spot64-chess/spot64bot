@@ -40,6 +40,7 @@ def main() -> int:
     if args.command == "serve":
         github_credentials = (
             "SPOT64_BOT_KEY_PATH",
+            "SPOT64_BOT_APPROVAL_TOKEN",
             "GH_TOKEN",
             "GITHUB_TOKEN",
             "GH_ENTERPRISE_TOKEN",
@@ -58,6 +59,9 @@ def main() -> int:
             config,
             secret("SPOT64_BOT_PROXY_SECRET", args.secrets_dir),
             Path(secret("SPOT64_BOT_KEY_PATH", args.secrets_dir)).expanduser(),
+            secret("SPOT64_BOT_APPROVAL_TOKEN", args.secrets_dir)
+            if config.approvals_enabled
+            else "",
         )
     elif args.command == "status":
         status = Queue(config.state / "queue.sqlite3").status()
