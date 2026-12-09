@@ -836,7 +836,12 @@ def test_worker_receipt_diagnostics_and_should_fix_hold(
         assert statuses[0]["state"] == "success"
         assert "; should-fix" in statuses[0]["description"]
         assert not attempts[0]["receipt_problems"] and not report["failures"]
-        assert any("Review receipt" in str(data) for op, data in gh.writes if op == "comment")
+        bodies = [str(data) for op, data in gh.writes if op == "comment"]
+        assert any(
+            "<details><summary>Review receipt (JSON)</summary>\n\n```json\n" in body
+            and body.endswith("\n```\n\n</details>")
+            for body in bodies
+        )
     else:
         assert statuses[0]["state"] == "error"
         assert "evidence reference missing" in statuses[0]["description"]

@@ -565,10 +565,12 @@ def comment(
     ]
     if outside:
         parts.append("Read-only outside-contributor review: no code execution or auto-merge.")
+    # Collapsed: the receipt is long, and nothing reads it back from the comment.
     parts += [
-        "### Review receipt",
+        "<details><summary>Review receipt (JSON)</summary>",
         "```json\n"
         + json.dumps(receipt, ensure_ascii=True, indent=2).replace("@", "\\u0040")
         + "\n```",
+        "</details>",
     ]
     return "\n\n".join(parts)
