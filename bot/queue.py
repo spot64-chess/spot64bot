@@ -1,0 +1,310 @@
+"""Durable, per-head review scheduling and webhook ingestion."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from .policy import object_dict, objects
+
+
+@dataclass(frozen=True)
+class Job:
+    id: int
+    repo: str
+    number: int
+    head: str
+    kind: str
+    attempts: int
+
+
+def route(event: str, data: dict[str, object]) -> list[tuple[int, str, str]]:
+    action = data.get("action")
+    if event == "pull_request" and action in (
+        "opened",
+        "synchronize",
+        "reopened",
+        "ready_for_review",
+        "converted_to_draft",
+        "closed",
+    ):
+        pr = object_dict(data["pull_request"])
+        head = str(object_dict(pr["head"])["sha"])
+        if pr.get("draft") and action not in ("converted_to_draft", "closed"):
+            return []
+        kind = "cancel" if action in ("converted_to_draft", "closed") else "review"
+        return [(int(str(pr["number"])), head, kind)]
+    if event == "pull_request_review" and action in ("submitted", "dismissed"):
+        pr = object_dict(data["pull_request"])
+        return [(int(str(pr["number"])), str(object_dict(pr["head"])["sha"]), "policy")]
+    if event in ("check_suite", "check_run", "workflow_run") and action == "completed":
+        check = object_dict(data[event])
+        return [
+            (int(str(pr["number"])), str(object_dict(pr["head"])["sha"]), "policy")
+            for pr in objects(check.get("pull_requests", []))
+        ]
+    return []
+
+
+class Queue:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connect() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS deliveries(
+                    id TEXT PRIMARY KEY, event TEXT NOT NULL, payload TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS jobs(
+                    id INTEGER PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL,
+                    head TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
+                    attempts INTEGER NOT NULL DEFAULT 0, due REAL NOT NULL DEFAULT 0,
+                    detail TEXT NOT NULL DEFAULT '');
+                CREATE UNIQUE INDEX IF NOT EXISTS unique_review ON jobs(repo,number,head)
+                    WHERE kind='review';
+                CREATE TABLE IF NOT EXISTS fixes(repo TEXT, number INTEGER, rounds INTEGER,
+                    PRIMARY KEY(repo,number));
+                CREATE TABLE IF NOT EXISTS owner_requests(repo TEXT, number INTEGER, head TEXT,
+                    PRIMARY KEY(repo,number,head));
+                CREATE TABLE IF NOT EXISTS decisions(id INTEGER PRIMARY KEY, repo TEXT,
+                    number INTEGER, head TEXT, reasons TEXT, created REAL);
+                CREATE TABLE IF NOT EXISTS transcripts(
+                    job_id INTEGER, attempt INTEGER, model TEXT, phase TEXT,
+                    stdout_path TEXT, stderr_path TEXT, receipt_problems TEXT NOT NULL DEFAULT '[]',
+                    PRIMARY KEY(job_id,attempt,model,phase));
+                CREATE TABLE IF NOT EXISTS cleanup_errors(
+                    id INTEGER PRIMARY KEY, job_id INTEGER, attempt INTEGER,
+                    detail TEXT, created REAL);
+            """)
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        db = sqlite3.connect(self.path, timeout=10)
+        try:
+            db.row_factory = sqlite3.Row
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def recover(self) -> None:
+        with self.connect() as db:
+            db.execute("UPDATE jobs SET state='queued' WHERE state='running'")
+
+    def delivery_seen(self, delivery: str) -> bool:
+        with self.connect() as db:
+            return (
+                db.execute("SELECT 1 FROM deliveries WHERE id=?", (delivery,)).fetchone()
+                is not None
+            )
+
+    def record_output(self, job: Job, model: str, phase: str, stdout: str, stderr: str) -> None:
+        root = self.path.parent / "transcripts"
+        root.mkdir(mode=0o700, exist_ok=True)
+        key = hashlib.sha256(model.encode()).hexdigest()[:12]
+        stem = f"{job.id}-{job.attempts}-{phase}-{key}"
+        output, error = root / f"{stem}.jsonl", root / f"{stem}.stderr"
+        for path, text in ((output, stdout), (error, stderr)):
+            path.write_text(text)
+            path.chmod(0o600)
+        with self.connect() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO transcripts"
+                "(job_id,attempt,model,phase,stdout_path,stderr_path)"
+                " VALUES(?,?,?,?,?,?)",
+                (job.id, job.attempts, model, phase, str(output), str(error)),
+            )
+
+    def receipt_problems(self, job: Job, model: str, problems: list[str]) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE transcripts SET receipt_problems=? "
+                "WHERE job_id=? AND attempt=? AND model=? AND phase='review'",
+                (json.dumps(problems), job.id, job.attempts, model),
+            )
+
+    def ingest(
+        self,
+        delivery: str,
+        event: str,
+        data: dict[str, object],
+        allowed: frozenset[str],
+        *,
+        replay: bool = False,
+    ) -> bool:
+        repo = str(object_dict(data.get("repository", {})).get("full_name", ""))
+        tasks = route(event, data) if repo in allowed else []
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (
+                not replay
+                and not db.execute(
+                    "INSERT OR IGNORE INTO deliveries VALUES(?,?,?)",
+                    (delivery, event, json.dumps(data if repo in allowed else {})),
+                ).rowcount
+            ):
+                return False
+            for number, head, kind in tasks:
+                if kind == "review" and not replay and data.get("action") == "synchronize":
+                    # Use GitHub's causal previous head, not delivery ordering.
+                    # Delayed webhooks cannot cancel a newer unrelated head.
+                    db.execute(
+                        "UPDATE jobs SET state='cancelled' WHERE repo=? AND number=? "
+                        "AND head=? AND state IN ('queued','running')",
+                        (repo, number, data.get("before")),
+                    )
+                if kind == "cancel":
+                    db.execute(
+                        "UPDATE jobs SET state='cancelled' WHERE repo=? AND number=? "
+                        "AND state IN ('queued','running')",
+                        (repo, number),
+                    )
+                    kind = "policy"
+                if kind == "review" and (
+                    replay or data.get("action") in ("reopened", "ready_for_review")
+                ):
+                    states = "('error','cancelled')" if replay else "('cancelled')"
+                    db.execute(
+                        "UPDATE jobs SET state='queued', due=0 WHERE repo=? AND number=? "
+                        f"AND head=? AND kind='review' AND state IN {states}",
+                        (repo, number, head),
+                    )
+                # Many check-run, suite and workflow events refer to the same
+                # head; one queued policy reconciliation covers them.
+                if (
+                    kind == "policy"
+                    and db.execute(
+                        "SELECT 1 FROM jobs WHERE repo=? AND number=? AND head=? "
+                        "AND kind='policy' AND state='queued'",
+                        (repo, number, head),
+                    ).fetchone()
+                ):
+                    continue
+                db.execute(
+                    "INSERT OR IGNORE INTO jobs(repo,number,head,kind) VALUES(?,?,?,?)",
+                    (repo, number, head, kind),
+                )
+        return True
+
+    def supersede(self, repo: str, number: int, current: str) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE jobs SET state='cancelled' WHERE repo=? AND number=? AND head<>? "
+                "AND state IN ('queued','running')",
+                (repo, number, current),
+            )
+
+    def replay(self, delivery: str, allowed: frozenset[str]) -> bool:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT event,payload FROM deliveries WHERE id=?", (delivery,)
+            ).fetchone()
+        return bool(
+            row
+            and self.ingest(
+                delivery, row["event"], json.loads(row["payload"]), allowed, replay=True
+            )
+        )
+
+    def claim(self) -> Job | None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT * FROM jobs j WHERE state='queued' AND due<=? AND NOT EXISTS "
+                "(SELECT 1 FROM jobs k WHERE k.repo=j.repo AND k.number=j.number "
+                "AND k.state='running' AND k.kind=j.kind AND k.head=j.head) "
+                "ORDER BY id LIMIT 1",
+                (time.time(),),
+            ).fetchone()
+            if row is None:
+                return None
+            db.execute(
+                "UPDATE jobs SET state='running', attempts=attempts+1 WHERE id=?", (row["id"],)
+            )
+            return Job(
+                row["id"], row["repo"], row["number"], row["head"], row["kind"], row["attempts"] + 1
+            )
+
+    def cancelled(self, job: Job) -> bool:
+        with self.connect() as db:
+            state = str(db.execute("SELECT state FROM jobs WHERE id=?", (job.id,)).fetchone()[0])
+            return state != "running"
+
+    def finish(self, job: Job, state: str, detail: str = "", delay: float = 0) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE jobs SET state=?,detail=?,due=? WHERE id=? AND state='running'",
+                (state, detail, time.time() + delay, job.id),
+            )
+
+    def fix_round(self, repo: str, number: int) -> int | None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "INSERT INTO fixes VALUES(?,?,1) ON CONFLICT(repo,number) DO UPDATE "
+                "SET rounds=rounds+1 WHERE rounds<3 RETURNING rounds",
+                (repo, number),
+            ).fetchone()
+            return None if row is None else int(row[0])
+
+    def owners_once(self, job: Job) -> bool:
+        with self.connect() as db:
+            return bool(
+                db.execute(
+                    "INSERT OR IGNORE INTO owner_requests VALUES(?,?,?)",
+                    (job.repo, job.number, job.head),
+                ).rowcount
+            )
+
+    def decision(self, job: Job, reasons: tuple[str, ...]) -> None:
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO decisions(repo,number,head,reasons,created) VALUES(?,?,?,?,?)",
+                (job.repo, job.number, job.head, json.dumps(reasons), time.time()),
+            )
+
+    def record_cleanup_error(self, job: Job, detail: str) -> None:
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO cleanup_errors(job_id,attempt,detail,created) VALUES(?,?,?,?)",
+                (job.id, job.attempts, detail, time.time()),
+            )
+
+    def status(self) -> dict[str, object]:
+        with self.connect() as db:
+            return {
+                "queue": [
+                    dict(row)
+                    for row in db.execute("SELECT state,count(*) AS count FROM jobs GROUP BY state")
+                ],
+                "last_runs": [
+                    dict(row) for row in db.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 20")
+                ],
+                "failures": [
+                    dict(row)
+                    for row in db.execute(
+                        "SELECT * FROM jobs WHERE state='error' ORDER BY id DESC LIMIT 20"
+                    )
+                ],
+                "cleanup_errors": [
+                    dict(row)
+                    for row in db.execute("SELECT * FROM cleanup_errors ORDER BY id DESC LIMIT 20")
+                ],
+                "transcripts": [
+                    {**dict(row), "receipt_problems": json.loads(row["receipt_problems"])}
+                    for row in db.execute(
+                        "SELECT * FROM transcripts WHERE job_id IN "
+                        "(SELECT id FROM jobs ORDER BY id DESC LIMIT 20) "
+                        "ORDER BY job_id DESC,attempt DESC"
+                    )
+                ],
+                "decisions": [
+                    dict(row)
+                    for row in db.execute("SELECT * FROM decisions ORDER BY id DESC LIMIT 20")
+                ],
+            }

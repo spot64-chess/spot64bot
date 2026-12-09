@@ -1,0 +1,413 @@
+"""Webhook ingress, review jobs and deterministic policy reconciliation."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import signal
+import sqlite3
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import FrameType
+from typing import Any
+
+from .config import Config
+from .isolation import review_identity
+from .policy import Pull, decide, object_dict, objects
+from .proxy import Client
+from .queue import Job, Queue
+from .review import (
+    PROMPTS,
+    Cancelled,
+    RateLimited,
+    ReviewError,
+    Worktrees,
+    build_receipt,
+    comment,
+    invoke,
+    model_order,
+    named_models,
+    parse_verdict,
+    review_prompt,
+)
+
+
+def webhook_valid(key: str, body: bytes, supplied: str) -> bool:
+    return bool(re.fullmatch(r"sha256=[a-f0-9]{64}", supplied)) and hmac.compare_digest(
+        "sha256=" + hmac.new(key.encode(), body, hashlib.sha256).hexdigest(), supplied
+    )
+
+
+def log(event: str, **fields: object) -> None:
+    print(json.dumps({"event": event, "time": time.time(), **fields}), flush=True)
+
+
+class PublishedReviewError(Exception):
+    """A review status was recorded; a subsequent operation failed."""
+
+
+class Worker:
+    def __init__(self, config: Config, queue: Queue, client: Client) -> None:
+        self.config, self.queue, self.client = config, queue, client
+        self.worktrees = Worktrees(config)
+        self.stop = threading.Event()
+
+    def cancelled(self, job: Job) -> bool:
+        return self.stop.is_set() or self.queue.cancelled(job)
+
+    def pull(self, job: Job) -> Pull:
+        return Pull.from_api(job.repo, object_dict(self.client.call("pull", job.repo, job.number)))
+
+    def call(self, job: Job, op: str, **args: object) -> object:
+        return self.client.call(op, job.repo, job.number, job.head, **args)
+
+    def policy(self, job: Job, *, request_owners: bool = False) -> None:
+        bound = job.repo in self.config.bound
+        if not bound and not request_owners:
+            self.queue.decision(job, ("bot status not yet bound",))
+            return
+        current = self.pull(job)
+        if current.head != job.head:
+            self.queue.decision(job, ("head changed",))
+            return
+        if current.outside or not current.open or current.draft:
+            self.queue.decision(job, ("outside, closed or draft",))
+            if bound and current.auto_merge:
+                self.call(job, "disable")
+            return
+        obs = object_dict(self.call(job, "observations"))
+        raw_owners = obs["owners"]
+        if not isinstance(raw_owners, list):
+            raise ReviewError("invalid owner observation")
+        owners = tuple(str(o) for o in raw_owners)
+        result = decide(
+            current,
+            expected=job.head,
+            trusted=self.config.trusted,
+            gate=obs["gate"] is True,
+            review=obs["review"] is True,
+            owned=obs["owned"] is True,
+            owners=owners,
+            changes_requested=obs["changes_requested"] is not False,
+            should_fix_pending=obs.get("should_fix_pending") is True,
+        )
+        self.queue.decision(job, result.reasons if bound else ("bot status not yet bound",))
+        if bound:
+            if result.enable:
+                self.call(job, "enable")
+            elif current.auto_merge:
+                self.call(job, "disable")
+        if request_owners and obs["owned"] and self.queue.owners_once(job):
+            self.call(
+                job,
+                "comment",
+                body="CODEOWNERS paths are touched at "
+                + job.head
+                + ". See the review evidence above. Owner approval is required; "
+                "the bot will not auto-merge this pull request.",
+            )
+            self.call(job, "owners")
+
+    def cleanup_error(self, job: Job, reason: str) -> None:
+        log("cleanup_error", job=job.id, reason=reason)
+        try:
+            self.queue.record_cleanup_error(job, reason)
+        except sqlite3.Error as exc:
+            log("cleanup_error_record_failed", job=job.id, reason=type(exc).__name__)
+
+    def require_current(self, job: Job) -> Pull:
+        if self.cancelled(job):
+            raise Cancelled
+        pr = self.pull(job)
+        if pr.head != job.head or pr.draft or not pr.open:
+            raise Cancelled
+        return pr
+
+    def review(self, job: Job) -> None:
+        pr = self.require_current(job)
+        self.queue.supersede(job.repo, job.number, job.head)
+        if pr.auto_merge and job.repo in self.config.bound:
+            self.call(job, "disable")
+        procedure = object_dict(self.client.call("procedure", "spot64-chess/.github"))
+        if not procedure.get("text") or not re.fullmatch("[a-f0-9]{40}", str(procedure["commit"])):
+            raise ReviewError("procedure could not be pinned")
+        raw = object_dict(self.call(job, "pull"))
+        commits = objects(self.call(job, "commits"))
+        author_text = (
+            pr.body
+            + "\n"
+            + "\n".join(str(object_dict(c["commit"]).get("message", "")) for c in commits)
+        )
+        models = model_order(self.config.models, author_text)
+        author_model = next(iter(named_models(self.config.models, author_text)), "unknown")
+        issues = []
+        linked = set()
+        for match in re.finditer(
+            r"\b(?:closes|fixes|resolves)\s+(?:(spot64-chess/[A-Za-z0-9_.-]+))?#([1-9][0-9]*)",
+            pr.body,
+            re.I,
+        ):
+            repo = match[1] or job.repo
+            number = int(match[2])
+            url = f"https://github.com/{repo}/issues/{number}"
+            if url in linked:
+                continue
+            linked.add(url)
+            issues.append(self.client.call("issue", repo, number))
+        obs = object_dict(self.call(job, "observations"))
+        with self.worktrees.checkout(pr, lambda reason: self.cleanup_error(job, reason)) as work:
+            diff = self.worktrees.diff(pr, work)
+            context: dict[str, object] = {
+                "pr": raw,
+                "commits": commits,
+                "linked_issues": issues,
+                "receipt_issue_urls": sorted(linked),
+                "observations": obs,
+            }
+            prompt = review_prompt(pr, procedure, diff, context)
+            for model in models:
+                try:
+                    output = invoke(
+                        self.config,
+                        model,
+                        work,
+                        prompt,
+                        lambda: self.cancelled(job),
+                        outside=pr.outside,
+                        record=lambda out, err: self.queue.record_output(
+                            job, model, "review", out, err
+                        ),
+                    )
+                    result = parse_verdict(output)
+                    break
+                except RateLimited:
+                    continue
+            else:
+                raise RateLimited
+            if not pr.outside and not result["checks_run"]:
+                raise ReviewError("trusted review missing probe results")
+            receipt, problems = build_receipt(
+                job, result, linked, outside=pr.outside, diff_chars=len(diff)
+            )
+            self.queue.receipt_problems(job, model, problems)
+            if problems:
+                raise ReviewError("Invalid receipt: " + "; ".join(problems))
+            self.require_current(job)
+            body = comment(
+                job, model, author_model, str(procedure["commit"]), result, receipt, pr.outside
+            )
+            url = str(self.call(job, "comment", body=body))
+            state = "success" if result["verdict"] == "pass" else "failure"
+            verdict_label = str(result["verdict"])
+            if result["should_fix"]:
+                verdict_label += "; should-fix"
+            self.call(
+                job,
+                "status",
+                state=state,
+                description=f"{verdict_label} (procedure {str(procedure['commit'])[:7]})",
+                url=url,
+            )
+            try:
+                self.policy(job, request_owners=True)
+                if (
+                    state == "failure"
+                    and job.repo in self.config.bound
+                    and self.config.fix_enabled
+                    and pr.author.casefold() in self.config.trusted
+                    and (
+                        pr.author.casefold() in self.config.agents
+                        or "<!-- spot64-agent -->" in pr.body
+                    )
+                    and pr.base == "main"
+                    and not obs["owned"]
+                ):
+                    round_number = self.queue.fix_round(job.repo, job.number)
+                    if round_number is None:
+                        self.call(
+                            job,
+                            "comment",
+                            body="Spot64Bot stopped: the three fix rounds are exhausted.",
+                        )
+                        return
+                    self.require_current(job)
+                    fix_prompt = (
+                        (PROMPTS / "fix.md").read_text() + "\n" + json.dumps(result["blocking"])
+                    )
+                    invoke(
+                        self.config,
+                        models[-1],
+                        work,
+                        fix_prompt,
+                        lambda: self.cancelled(job),
+                        outside=False,
+                        fix=True,
+                        record=lambda out, err: self.queue.record_output(
+                            job, models[-1], "fix", out, err
+                        ),
+                    )
+                    commit = self.worktrees.fix_commit(work, pr)
+                    if commit:
+                        self.call(job, "push", commit=commit)
+            except Cancelled:
+                raise
+            except Exception as exc:
+                # A failed auto-merge or repair must not overwrite an observed
+                # review verdict with error.
+                raise PublishedReviewError(type(exc).__name__) from exc
+
+    def run_job(self, job: Job) -> None:
+        try:
+            if job.kind == "review":
+                self.review(job)
+            else:
+                self.policy(job)
+            self.queue.finish(job, "done")
+        except Cancelled:
+            self.queue.finish(job, "queued" if self.stop.is_set() else "cancelled")
+        except PublishedReviewError as exc:
+            self.queue.finish(job, "error", f"post-review: {exc}")
+            log("post_review_error", job=job.id, reason=str(exc))
+        except RateLimited:
+            if job.attempts < 5:
+                self.queue.finish(
+                    job, "queued", "provider rate limited", min(1800, 60 * 2 ** (job.attempts - 1))
+                )
+                return
+            self.fail(job, "provider retry limit")
+        except ReviewError as exc:
+            self.fail(job, str(exc))
+        except Exception as exc:
+            self.fail(job, type(exc).__name__)
+
+    def fail(self, job: Job, reason: str) -> None:
+        if job.kind == "review":
+            try:
+                self.require_current(job)
+                self.call(job, "status", state="error", description=reason[:140], url="")
+            except Exception:
+                log("error_status_unavailable", job=job.id)
+        self.queue.finish(job, "error", reason)
+        log("job_error", job=job.id, reason=reason)
+
+    def loop(self, stop: threading.Event) -> None:
+        while not stop.is_set():
+            job = self.queue.claim()
+            if job is None:
+                stop.wait(0.5)
+            else:
+                log(
+                    "job_started",
+                    job=job.id,
+                    repo=job.repo,
+                    number=job.number,
+                    head=job.head,
+                    kind=job.kind,
+                )
+                self.run_job(job)
+                log("job_finished", job=job.id)
+
+
+def webhook_handler(
+    queue: Queue, config: Config, key: str, client: Client | None = None
+) -> type[BaseHTTPRequestHandler]:
+    sync_lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            if self.path != "/webhook/github":
+                self.send_error(404)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 5_000_000:
+                    self.send_error(413)
+                    return
+                body = self.rfile.read(length)
+                if not webhook_valid(key, body, self.headers.get("X-Hub-Signature-256", "")):
+                    self.send_error(401)
+                    return
+                delivery = self.headers.get("X-GitHub-Delivery", "")
+                event = self.headers.get("X-GitHub-Event", "")
+                if not re.fullmatch(r"[A-Za-z0-9-]{1,128}", delivery) or not event:
+                    self.send_error(400)
+                    return
+                data = object_dict(json.loads(body))
+                repo = str(object_dict(data.get("repository", {})).get("full_name", ""))
+                if (
+                    event == "pull_request"
+                    and data.get("action") == "synchronize"
+                    and repo in config.bound
+                ):
+                    # Do not enqueue a review until the exact new head has had
+                    # its existing auto-merge disabled. This path does not wait
+                    # for a worker and duplicate deliveries do not undo later reviews.
+                    with sync_lock:
+                        if queue.delivery_seen(delivery):
+                            accepted = False
+                        else:
+                            pr = object_dict(data["pull_request"])
+                            number = int(str(pr["number"]))
+                            head = str(object_dict(pr["head"])["sha"])
+                            try:
+                                if client is None:
+                                    raise RuntimeError("proxy client unavailable")
+                                client.call("disable", repo, number, head)
+                            except (OSError, RuntimeError):
+                                log("synchronize_disable_unavailable", delivery=delivery, repo=repo)
+                                self.send_error(503)
+                                return
+                            accepted = queue.ingest(delivery, event, data, config.repositories)
+                else:
+                    accepted = queue.ingest(delivery, event, data, config.repositories)
+            except (ValueError, KeyError, TypeError):
+                self.send_error(400)
+                return
+            log("webhook", delivery=delivery, event_type=event, accepted=accepted)
+            self.send_response(202 if accepted else 200)
+            self.end_headers()
+
+    return Handler
+
+
+def serve(config: Config, webhook_secret: str, proxy_secret: str) -> None:
+    queue = Queue(config.state / "queue.sqlite3")
+    review_identity(config)
+    queue.recover()
+    worker = Worker(config, queue, Client(config.proxy_port, proxy_secret))
+    stop = worker.stop
+    threads = [
+        threading.Thread(target=worker.loop, args=(stop,), daemon=True)
+        for _ in range(config.concurrency)
+    ]
+    for thread in threads:
+        thread.start()
+
+    def shutdown(_signum: int, _frame: FrameType | None) -> None:
+        raise KeyboardInterrupt
+
+    previous = (
+        signal.signal(signal.SIGTERM, shutdown)
+        if threading.current_thread() is threading.main_thread()
+        else None
+    )
+    with ThreadingHTTPServer(
+        ("127.0.0.1", config.webhook_port),
+        webhook_handler(queue, config, webhook_secret, worker.client),
+    ) as server:
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join(timeout=5)
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)

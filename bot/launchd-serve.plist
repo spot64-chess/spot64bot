@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>org.spot64.bot.serve</string>
+  <key>UserName</key><string>_spot64serve</string>
+  <key>ProgramArguments</key><array>
+    <string>/ABSOLUTE/RUNTIME/bin/python</string><string>-m</string><string>bot</string>
+    <string>--config</string><string>/ABSOLUTE/SERVE-CONFIG/bot.toml</string>
+    <string>--secrets-dir</string><string>/ABSOLUTE/SERVE-CONFIG/secrets</string><string>serve</string>
+  </array>
+  <key>WorkingDirectory</key><string>/ABSOLUTE/CHECKOUT</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>HOME</key><string>/ABSOLUTE/SERVE-HOME</string>
+    <key>PATH</key><string>/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>/ABSOLUTE/STATE/serve.log</string>
+  <key>StandardErrorPath</key><string>/ABSOLUTE/STATE/serve.stderr</string>
+</dict></plist>

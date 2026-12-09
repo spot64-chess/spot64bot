@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+root=$(cd -- "$(dirname -- "$(realpath "$0")")/.." && pwd)
+exec uv run --project "$root" --directory "$root" python -m bot "$@"

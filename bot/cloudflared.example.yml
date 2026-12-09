@@ -1,0 +1,8 @@
+# Fill with the operator's tunnel ID and credential file path. Keep actual file local.
+tunnel: TUNNEL-ID
+credentials-file: /ABSOLUTE/PRIVATE/TUNNEL-CREDENTIALS.json
+ingress:
+  - hostname: webhook.example.com
+    path: ^/webhook/github$
+    service: http://127.0.0.1:8765
+  - service: http_status:404
