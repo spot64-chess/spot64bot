@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "repository": "spot64-chess/.github",
+  "reviewed_head": "72af246a7ca7f9976889465c225ac764b2f1f4c9",
+  "verdict": "pass",
+  "linked_issues": [
+    {
+      "url": "https://github.com/spot64-chess/.github/issues/9",
+      "criteria": [
+        {
+          "criterion": "Catch Exception as well as SystemExit around status_lines and report it.",
+          "outcome": "met",
+          "evidence": ["hook-probes", "review-comment"]
+        },
+        {
+          "criterion": "Catch Exception as well as SystemExit around gc and report it.",
+          "outcome": "met",
+          "evidence": ["hook-probes", "review-comment"]
+        },
+        {
+          "criterion": "Keep the hook's JSON output and exit code 0 in every case.",
+          "outcome": "met",
+          "evidence": ["hook-probes"]
+        },
+        {
+          "criterion": "Test non-SystemExit status errors: valid hook JSON naming the error and gc still runs.",
+          "outcome": "met",
+          "evidence": ["pytest", "base-regression", "hook-probes"]
+        },
+        {
+          "criterion": "Direct commands keep failing loudly.",
+          "outcome": "met",
+          "evidence": ["direct-probes"]
+        }
+      ]
+    }
+  ],
+  "commands": [
+    {
+      "id": "ruff",
+      "command": "uv sync --frozen; uv run ruff check .; uv run ruff format --check .",
+      "state": "observed",
+      "result": "All checks passed; 4 files already formatted (review comment)."
+    },
+    {
+      "id": "pytest",
+      "command": "uv run pytest",
+      "state": "observed",
+      "result": "83 passed (review comment)."
+    },
+    {
+      "id": "base-regression",
+      "command": "New tests against the scratch copy from git show origin/main:scripts/spot64_coord.py (exact test invocation not quoted in review)",
+      "state": "observed",
+      "result": "Status-error and gc-error regressions fail on base; SystemExit case passes (review comment)."
+    },
+    {
+      "id": "hook-probes",
+      "command": "python3 <copy> hook-session (scratch copies, base and head)",
+      "state": "observed",
+      "result": "Head reports JSONDecodeError and KeyError, emits SessionStart JSON and exits 0; GC-RAN after status error. SystemExit message unchanged. Base crashes on those non-SystemExit exceptions. KeyboardInterrupt unchanged (exit 130)."
+    },
+    {
+      "id": "direct-probes",
+      "command": "Direct status and gc --apply on scratch copies, with injected errors (review comment)",
+      "state": "observed",
+      "result": "Both base and head report traceback and exit 1; real cleanup was not invoked."
+    },
+    {
+      "id": "merge-tree",
+      "command": "git merge-tree --write-tree --name-only origin/main HEAD",
+      "state": "observed",
+      "result": "Clean; no conflicts, current base 52eef2c (review comment)."
+    }
+  ],
+  "ci": [
+    {
+      "id": "gate",
+      "check": "Gate",
+      "state": "passed",
+      "result": "Success on 72af246a7ca7f9976889465c225ac764b2f1f4c9; original review and check-runs API agree."
+    }
+  ],
+  "artifacts": [
+    {
+      "id": "review-comment",
+      "url": "https://github.com/spot64-chess/.github/pull/10#issuecomment-7463663113",
+      "state": "available",
+      "result": "Published review comment with exact reviewed head and pass verdict; source for this transcription."
+    },
+    {
+      "id": "ci-job",
+      "url": "https://github.com/spot64-chess/.github/actions/runs/47692962881/job/146219415340",
+      "state": "available",
+      "result": "Gate check-run record returned by GitHub for the reviewed head; job log not inspected."
+    }
+  ],
+  "limitations": [
+    "Historical transcription from the public reviewer comment, not a new review or rerun of its commands.",
+    "Probes stubbed status_lines, gc and gc_repo in scratch copies; actual destructive gc was not exercised.",
+    "KeyboardInterrupt remains uncaught and exits 130 on both base and head.",
+    "The exact authoring model and several scratch invocations were not quoted in the original review."
+  ]
+}
