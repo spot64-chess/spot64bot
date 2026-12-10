@@ -544,6 +544,8 @@ def comment(
     result: dict[str, object],
     receipt: dict[str, object],
     outside: bool,
+    *,
+    owned: bool,
 ) -> str:
     def items(key: str) -> list[str]:
         entries = result[key]
@@ -577,6 +579,11 @@ def comment(
     ]
     if outside:
         parts.append("Read-only outside-contributor review: no code execution or auto-merge.")
+    if owned:
+        parts.append(
+            "**Touches code-owner paths:** a code owner's approval is required, and "
+            "Spot64Bot will not merge this pull request."
+        )
     parts.append(
         "| " + " | ".join(titles[k] for k in counted) + " |\n"
         "|" + "---|" * len(counted) + "\n"

@@ -1442,10 +1442,7 @@ def test_unbound_owner_requests_remain_independent_of_auto_merge(tmp_path: Path)
     job = Job(1, REPO, 1, HEAD, "review", 1)
     worker.policy(job, request_owners=True)
     worker.policy(job, request_owners=True)
-    assert [path for path, _ in gh.writes] == [
-        "comment",
-        f"/repos/{REPO}/pulls/1/requested_reviewers",
-    ]
+    assert [path for path, _ in gh.writes] == [f"/repos/{REPO}/pulls/1/requested_reviewers"]
 
 
 @pytest.mark.parametrize(
@@ -1961,7 +1958,7 @@ def test_review_comment_keeps_findings_open_and_collapses_the_rest(verdict: str)
         "limitations": [],
     }
     job = Job(1, REPO, 7, HEAD, "review", 1)
-    body = comment(job, "m/model", "unknown", BASE, result, {"x": 1}, outside=True)
+    body = comment(job, "m/model", "unknown", BASE, result, {"x": 1}, outside=True, owned=True)
     lines = body.splitlines()
     assert lines[0] == "## Spot64Bot review: " + ("PASS" if verdict == "pass" else "FAIL")
     assert f"`{HEAD[:7]}`" in lines[2] and f"blob/{BASE}/review-procedure.md" in lines[2]
@@ -1981,6 +1978,9 @@ def test_review_comment_keeps_findings_open_and_collapses_the_rest(verdict: str)
         assert "<" not in safe and "\n" not in safe
     assert body.count("<details>") == body.count("</details>")
     assert "Read-only outside-contributor review" in body
+    assert "**Touches code-owner paths:** a code owner's approval is required" in body
+    plain = comment(job, "m/model", "unknown", BASE, result, {"x": 1}, outside=False, owned=False)
+    assert "code-owner paths" not in plain
     for title in ("Suggestions (2)", "Checked and fine (1)", "Checks run (1)", "Audit record"):
         assert f"<details><summary>{title}</summary>" in body
     assert "Limitations" not in body

@@ -123,15 +123,8 @@ class Worker:
                     raise ReviewError("invalid approval refusal")
                 reasons = tuple(str(r) for r in denied)
             self.queue.decision(job, reasons)
+        # The review comment itself says that owner approval is required.
         if request_owners and obs["owned"] and self.queue.owners_once(job):
-            self.call(
-                job,
-                "comment",
-                body="CODEOWNERS paths are touched at "
-                + job.head
-                + ". See the review evidence above. Owner approval is required; "
-                "the bot will not auto-merge this pull request.",
-            )
             self.call(job, "owners")
 
     def cleanup_error(self, job: Job, reason: str) -> None:
@@ -220,7 +213,14 @@ class Worker:
                 raise ReviewError("Invalid receipt: " + "; ".join(problems))
             self.require_current(job)
             body = comment(
-                job, model, author_model, str(procedure["commit"]), result, receipt, pr.outside
+                job,
+                model,
+                author_model,
+                str(procedure["commit"]),
+                result,
+                receipt,
+                pr.outside,
+                owned=obs["owned"] is True,
             )
             url = str(self.call(job, "comment", body=body))
             state = "success" if result["verdict"] == "pass" else "failure"
