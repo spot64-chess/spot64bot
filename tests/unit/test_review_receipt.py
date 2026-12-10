@@ -156,9 +156,14 @@ def test_invalid_acceptance_evidence_reference(receipt: dict[str, Any], referenc
     assert not inspect(receipt).complete
 
 
-def test_unverified_or_empty_criteria_are_not_complete(receipt: dict[str, Any]) -> None:
-    receipt["linked_issues"][0]["criteria"][0]["outcome"] = "unverified"
-    assert not inspect(receipt).complete
+def test_unverified_criteria_are_valid_without_evidence_but_empty_criteria_are_not(
+    receipt: dict[str, Any],
+) -> None:
+    criterion = receipt["linked_issues"][0]["criteria"][0]
+    criterion["outcome"] = "unverified"
+    assert inspect(receipt).complete
+    criterion["evidence"] = []
+    assert inspect(receipt).complete
     receipt["linked_issues"][0]["criteria"] = []
     assert not inspect(receipt).complete
 

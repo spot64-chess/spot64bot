@@ -147,13 +147,11 @@ def verdict(
     should_fix: bool = False,
     receipt: object | None = None,
     blocking: list[str] | None = None,
-    issues_unmet: list[str] | None = None,
 ) -> str:
     value: dict[str, object] = {
         "verdict": state,
         "blocking": (["a defect"] if state == "blocking" else []) if blocking is None else blocking,
         "should_fix": ["answer this"] if should_fix else [],
-        "issues_unmet": issues_unmet or [],
         "suggestions": [],
         "checked_fine": [],
         "checks_run": [] if outside else ["git diff: inspected"],
@@ -184,7 +182,6 @@ def test_verdict_final_message_only() -> None:
         verdict("blocking").replace("a defect", ""),
         verdict(blocking=["unexpected"]),
         verdict("blocking", blocking=[]),
-        verdict(issues_unmet=["not met"]),
     ):
         with pytest.raises(ReviewError):
             parse_verdict(bad)
@@ -869,9 +866,12 @@ def test_synchronize_disables_before_review_can_be_claimed(tmp_path: Path, bound
         thread.join(timeout=2)
 
 
-@pytest.mark.parametrize("valid", [True, False])
+@pytest.mark.parametrize(
+    ("outcome", "valid"),
+    [("met", True), ("met", False), ("unverified", True), ("unmet", True), ("unmet", False)],
+)
 def test_worker_receipt_diagnostics_and_should_fix_hold(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, valid: bool
 ) -> None:
     monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
     base, head = local_fixture(tmp_path)
@@ -882,21 +882,24 @@ def test_worker_receipt_diagnostics_and_should_fix_hold(
                 "criteria": [
                     {
                         "criterion": "sample contains two",
-                        "outcome": "met",
-                        "evidence": ["check-1" if valid else "missing"],
+                        "outcome": outcome,
+                        "evidence": []
+                        if outcome == "unverified"
+                        else ["check-1" if valid else "missing"],
                     }
                 ],
             }
         ]
     }
-    transcript = verdict(should_fix=True, receipt=mapping)
+    transcript = verdict(should_fix=outcome == "met", receipt=mapping)
     exe = tmp_path / "fake-omp"
     exe.write_text("#!/usr/bin/env python3\nprint(" + repr(transcript) + ")\n")
     exe.chmod(0o700)
     cfg = replace(config(tmp_path), omp=str(exe))
     item = raw(head)
     item["base"] = {"ref": "main", "sha": base}
-    item["body"] = "Closes #1"
+    keyword = {"met": "Closes", "unverified": "Fixes", "unmet": "Resolves"}[outcome]
+    item["body"] = f"{keyword} #1"
     gh = FakeGitHub(cfg, item)
     queue = Queue(tmp_path / "queue")
     queue.ingest("delivery", "pull_request", event(head), cfg.repositories)
@@ -910,8 +913,8 @@ def test_worker_receipt_diagnostics_and_should_fix_hold(
     statuses = [data for path, data in gh.writes if path.endswith("/statuses/" + head)]
     assert len(statuses) == 1 and isinstance(statuses[0], dict)
     if valid:
-        assert statuses[0]["state"] == "success"
-        assert "; should-fix" in statuses[0]["description"]
+        assert statuses[0]["state"] == ("failure" if outcome == "unmet" else "success")
+        assert ("; should-fix" in statuses[0]["description"]) == (outcome != "unmet")
         assert not attempts[0]["receipt_problems"] and not report["failures"]
         bodies = [str(data) for op, data in gh.writes if op == "comment"]
         assert any(
@@ -919,6 +922,20 @@ def test_worker_receipt_diagnostics_and_should_fix_hold(
             and body.endswith("\n```\n\n</details>")
             for body in bodies
         )
+        if outcome == "unverified":
+            assert any(
+                "**Issue #1:** 0 of 1 acceptance criteria met, 1 unverified." in body
+                and "### Should fix\n\n- #1: 'sample contains two' is unverified." in body
+                for body in bodies
+            )
+        if outcome == "unmet":
+            assert any(
+                body.startswith("## Spot64Bot review: FAIL")
+                and "### Blocking\n\n- #1: 'sample contains two' is not met. "
+                "Finish it, or change the closing keyword to Refs and narrow the issue."
+                in body
+                for body in bodies
+            )
     else:
         assert statuses[0]["state"] == "error"
         assert "evidence reference missing" in statuses[0]["description"]
@@ -1951,21 +1968,24 @@ def test_review_comment_keeps_findings_open_and_collapses_the_rest(verdict: str)
         "verdict": verdict,
         "blocking": ["app.py:3: crashes; probe exited 1"] if verdict == "blocking" else [],
         "should_fix": ["a.py:1: closes early </details> <b> & `list<int> && 2>&1`"],
-        "issues_unmet": ["#9: criterion two unmet"],
         "suggestions": ["name the test after its case", "ping @someone"],
         "checked_fine": ["pytest: 2 passed"],
         "checks_run": ["pytest -q: 2 passed"],
         "limitations": [],
     }
     job = Job(1, REPO, 7, HEAD, "review", 1)
-    body = comment(job, "m/model", "unknown", BASE, result, {"x": 1}, outside=True, owned=True)
+    body = comment(
+        job, "m/model", "unknown", BASE, result, {"linked_issues": []}, outside=True, owned=True
+    )
     lines = body.splitlines()
     assert lines[0] == "## Spot64Bot review: " + ("PASS" if verdict == "pass" else "FAIL")
     assert f"`{HEAD[:7]}`" in lines[2] and f"blob/{BASE}/review-procedure.md" in lines[2]
     blocking = "1" if verdict == "blocking" else "0"
-    assert f"| {blocking} | 1 | 1 | 2 |" in body
+    assert "| Blocking | Should fix | Suggestions |" in body
+    assert f"| {blocking} | 1 | 2 |" in body
+    assert "**Issue " not in body
     assert ("### Blocking" in body) == (verdict == "blocking")
-    assert "### Should fix" in body and "### Issues closed but not fully met" in body
+    assert "### Should fix" in body
     assert "closes early ＜/details> ＜b> & `list＜int> && 2>&1`" in body
     assert "</details> <b>" not in body
     for crafted in (
@@ -1979,10 +1999,77 @@ def test_review_comment_keeps_findings_open_and_collapses_the_rest(verdict: str)
     assert body.count("<details>") == body.count("</details>")
     assert "Read-only outside-contributor review" in body
     assert "**Touches code-owner paths:** a code owner's approval is required" in body
-    plain = comment(job, "m/model", "unknown", BASE, result, {"x": 1}, outside=False, owned=False)
+    plain = comment(
+        job, "m/model", "unknown", BASE, result, {"linked_issues": []}, outside=False, owned=False
+    )
     assert "code-owner paths" not in plain
     for title in ("Suggestions (2)", "Checked and fine (1)", "Checks run (1)", "Audit record"):
         assert f"<details><summary>{title}</summary>" in body
     assert "Limitations" not in body
     assert "@someone" not in body
     assert f"Reviewed-head: {HEAD}\nVerdict: {verdict}" in body
+
+
+@pytest.mark.parametrize(
+    ("issue_repo", "ref"),
+    [(REPO, "#8"), ("spot64-chess/.github", "spot64-chess/.github#8")],
+)
+@pytest.mark.parametrize(
+    ("outcome", "state"),
+    [("unmet", "blocking"), ("unmet", "pass"), ("unverified", "pass")],
+)
+def test_closed_issue_criteria_review(outcome: str, state: str, issue_repo: str, ref: str) -> None:
+    scope = (
+        f"{ref}: 'sample contains two' is not met (sample contains one). "
+        "Finish it, or change the closing keyword to Refs and narrow the issue."
+    )
+    criteria = [
+        {"criterion": "test", "outcome": "met", "evidence": ["check-1"]},
+        {
+            "criterion": "sample contains two",
+            "outcome": outcome,
+            "evidence": [] if outcome == "unverified" else ["check-1"],
+        },
+    ]
+    if outcome == "unmet":
+        criteria.append(
+            {"criterion": "another criterion", "outcome": "unmet", "evidence": ["check-1"]}
+        )
+    job = Job(1, REPO, 1, HEAD, "review", 1)
+    result = parse_verdict(
+        verdict(
+            state,
+            blocking=[scope] if state == "blocking" else [],
+            receipt={"linked_issues": [{"index": 1, "criteria": criteria}]},
+        )
+    )
+    receipt, problems = build_receipt(
+        job, result, {f"https://github.com/{issue_repo}/issues/8"}, outside=False, diff_chars=20
+    )
+    assert not problems
+    body = comment(job, "m/model", "unknown", BASE, result, receipt, outside=False, owned=False)
+    if outcome == "unmet":
+        assert result["verdict"] == receipt["verdict"] == "blocking"
+        assert body.startswith("## Spot64Bot review: FAIL")
+        first = (
+            scope
+            if state == "blocking"
+            else (
+                f"{ref}: 'sample contains two' is not met. "
+                "Finish it, or change the closing keyword to Refs and narrow the issue."
+            )
+        )
+        second = (
+            f"{ref}: 'another criterion' is not met. "
+            "Finish it, or change the closing keyword to Refs and narrow the issue."
+        )
+        assert result["blocking"] == [first, second]
+        assert f"### Blocking\n\n- {first}\n- {second}" in body
+        assert f"**Issue {ref}:** 1 of 3 acceptance criteria met, 0 unverified." in body
+    else:
+        assert result["should_fix"] == [
+            f"{ref}: 'sample contains two' is unverified. "
+            "Provide evidence, or change the closing keyword to Refs and narrow the issue."
+        ]
+        assert f"### Should fix\n\n- {ref}: 'sample contains two' is unverified." in body
+        assert f"**Issue {ref}:** 1 of 2 acceptance criteria met, 1 unverified." in body

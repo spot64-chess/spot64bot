@@ -14,7 +14,8 @@ result/description, and a state:
 Empty ci/artifacts lists mean none delegated/referenced; empty limitations means
 none reported. Delegated CI records checks left to CI without claiming a result;
 neither delegated nor skipped CI is acceptance evidence. Failed CI may support
-an unmet criterion, not a met one. All fields are required;
+an unmet criterion, not a met one. An unverified criterion may have no evidence
+references and does not invalidate the receipt. All fields are required;
 strings are printable single lines. See tests/fixtures/review_receipt_pr10.json
 for a full receipt transcribed from a public review. Save the JSON separately
 from the existing procedure comment (e.g. copy a companion JSON code block into
@@ -174,7 +175,7 @@ class Inspection:
             record.get("outcome"), f"{path}.outcome", ("met", "unmet", "unverified")
         )
         refs = self.entries(record.get("evidence"), f"{path}.evidence")
-        if not refs:
+        if not refs and outcome != "unverified":
             self.problem(f"{path}.evidence", "no evidence references")
         for index, ref in enumerate(refs):
             ref_path = f"{path}.evidence[{index}]"
@@ -185,8 +186,6 @@ class Inspection:
                     self.problem(ref_path, "evidence reference missing or unavailable")
                 elif state == "failed" and outcome == "met":
                     self.problem(ref_path, "failed check cannot support a met acceptance criterion")
-        if outcome == "unverified":
-            self.problem(path, "acceptance criterion unverified")
         if outcome == "unmet" and self.reported_verdict == "pass":
             self.problem(path, "pass verdict conflicts with unmet acceptance criterion")
 
