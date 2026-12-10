@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import stat
@@ -40,6 +41,12 @@ class Config:
     approvals_enabled: bool = False
     approval_classes: frozenset[str] = frozenset()
     approval_login: str = ""
+    max_cost_per_1k_lines_usd: float = 2.0
+    max_cost_ceiling_usd: float = 15.0
+    timeout_per_1k_lines_seconds: int = 300
+    timeout_ceiling_seconds: int = 2700
+    prompt_diff_chars: int = 60_000
+    prompt_file_diff_chars: int = 8_000
 
     @property
     def work_root(self) -> Path:
@@ -92,8 +99,28 @@ class Config:
         concurrency = int(data.get("concurrency", 2))
         timeout = int(data.get("timeout_seconds", 900))
         cost = float(data.get("max_cost_usd", 3))
-        if min(concurrency, timeout, cost) <= 0:
+        cost_rate = float(data.get("max_cost_per_1k_lines_usd", 2.0))
+        cost_ceiling = float(data.get("max_cost_ceiling_usd", max(15.0, cost)))
+
+        def integer(name: str, default: int) -> int:
+            value = data.get(name, default)
+            if type(value) is not int:
+                raise ValueError(f"{name} must be an integer")
+            return value
+
+        time_rate = integer("timeout_per_1k_lines_seconds", 300)
+        time_ceiling = integer("timeout_ceiling_seconds", max(2700, timeout))
+        prompt_chars = integer("prompt_diff_chars", 60_000)
+        file_chars = integer("prompt_file_diff_chars", 8_000)
+        if min(concurrency, timeout, cost, prompt_chars, file_chars) <= 0:
             raise ValueError("limits must be positive")
+        if (
+            not all(math.isfinite(v) for v in (cost, cost_rate, cost_ceiling))
+            or min(cost_rate, time_rate) < 0
+            or cost_ceiling < cost
+            or time_ceiling < timeout
+        ):
+            raise ValueError("budget rates must be non-negative and ceilings at least the bases")
         return cls(
             repos,
             frozenset(s.casefold() for s in strings("trusted_authors")),
@@ -121,6 +148,12 @@ class Config:
             enabled,
             frozenset(classes),
             login,
+            cost_rate,
+            cost_ceiling,
+            time_rate,
+            time_ceiling,
+            prompt_chars,
+            file_chars,
         )
 
 

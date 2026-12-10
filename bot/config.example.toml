@@ -17,6 +17,12 @@ proxy_port = 8766
 concurrency = 2
 timeout_seconds = 900
 max_cost_usd = 3.0
+max_cost_per_1k_lines_usd = 2.0
+max_cost_ceiling_usd = 15.0
+timeout_per_1k_lines_seconds = 300
+timeout_ceiling_seconds = 2700
+prompt_diff_chars = 60000
+prompt_file_diff_chars = 8000
 # Non-secret IDs from your App settings and organisation installation.
 app_id = 0
 installation_id = 0

@@ -32,6 +32,7 @@ from .review import (
     invoke,
     model_order,
     parse_verdict,
+    review_budget,
     review_prompt,
 )
 
@@ -176,6 +177,7 @@ class Worker:
         obs = object_dict(self.call(job, "observations"))
         with self.worktrees.checkout(pr, lambda reason: self.cleanup_error(job, reason)) as work:
             diff = self.worktrees.diff(pr, work)
+            budget = review_budget(self.config, diff.changed_lines)
             context: dict[str, object] = {
                 "pr": raw,
                 "commits": commits,
@@ -183,7 +185,7 @@ class Worker:
                 "receipt_issue_urls": sorted(linked),
                 "observations": obs,
             }
-            prompt = review_prompt(pr, procedure, diff, context)
+            prompt = review_prompt(pr, procedure, diff.prompt, context)
             for model in models:
                 try:
                     output = invoke(
@@ -192,6 +194,7 @@ class Worker:
                         work,
                         prompt,
                         lambda: self.cancelled(job),
+                        budget=budget,
                         outside=pr.outside,
                         record=lambda out, err: self.queue.record_output(
                             job, model, "review", out, err
@@ -206,7 +209,12 @@ class Worker:
             if not pr.outside and not result["checks_run"]:
                 raise ReviewError("trusted review missing probe results")
             receipt, problems = build_receipt(
-                job, result, linked, outside=pr.outside, diff_chars=len(diff)
+                job,
+                result,
+                linked,
+                outside=pr.outside,
+                diff_chars=diff.full_chars,
+                prompt_diff_chars=len(diff.prompt),
             )
             self.queue.receipt_problems(job, model, problems)
             if problems:
@@ -270,6 +278,7 @@ class Worker:
                         work,
                         fix_prompt,
                         lambda: self.cancelled(job),
+                        budget=budget,
                         outside=False,
                         fix=True,
                         record=lambda out, err: self.queue.record_output(
@@ -284,7 +293,8 @@ class Worker:
             except Exception as exc:
                 # A failed auto-merge or repair must not overwrite an observed
                 # review verdict with error.
-                raise PublishedReviewError(type(exc).__name__) from exc
+                detail = str(exc)[:140] if isinstance(exc, ReviewError) else type(exc).__name__
+                raise PublishedReviewError(detail) from exc
 
     def run_job(self, job: Job) -> None:
         try:

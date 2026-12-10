@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -13,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from scripts.review_receipt import inspect_receipt, unique_object
@@ -30,6 +32,7 @@ from .policy import Pull, object_dict, objects
 from .queue import Job
 
 PROMPTS = Path(__file__).parent / "prompts"
+OUTSIDE_DIFF_LIMIT = 400_000
 SECTIONS = (
     "blocking",
     "should_fix",
@@ -157,6 +160,47 @@ def provider_limited(output: str, stderr: str) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class ReviewBudget:
+    cost: float
+    timeout: int
+    changed_lines: int
+
+
+def review_budget(config: Config, changed_lines: int) -> ReviewBudget:
+    return ReviewBudget(
+        min(
+            config.max_cost_ceiling_usd,
+            config.max_cost + config.max_cost_per_1k_lines_usd * changed_lines / 1000,
+        ),
+        min(
+            config.timeout_ceiling_seconds,
+            config.timeout + (config.timeout_per_1k_lines_seconds * changed_lines + 999) // 1000,
+        ),
+        changed_lines,
+    )
+
+
+def response_spend(output: str) -> float | None:
+    """Sum final assistant usage only, not cumulative streaming deltas."""
+    spend = None
+    for line in output.splitlines():
+        try:
+            event = object_dict(json.loads(line))
+            if event.get("type") != "message_end":
+                continue
+            message = object_dict(event.get("message"))
+            if message.get("role") != "assistant":
+                continue
+            usage = object_dict(message.get("usage"))
+            total = object_dict(usage.get("cost")).get("total")
+        except ValueError:
+            continue
+        if type(total) in (int, float) and math.isfinite(total) and total >= 0:
+            spend = (spend or 0) + total
+    return spend
+
+
 def invoke(
     config: Config,
     model: str,
@@ -164,6 +208,7 @@ def invoke(
     prompt: str,
     cancelled: Callable[[], bool],
     *,
+    budget: ReviewBudget,
     outside: bool,
     fix: bool = False,
     record: Callable[[str, str], None] | None = None,
@@ -191,9 +236,9 @@ def invoke(
         "--profile",
         config.profile,
         "--max-cost",
-        str(config.max_cost),
+        str(budget.cost),
         "--max-time",
-        str(config.timeout),
+        str(budget.timeout),
     ]
     if not outside:
         args += ["--tools", tools, "--auto-approve"]
@@ -215,6 +260,8 @@ def invoke(
             os.chown(file, -1, group)
             file.chmod(0o640)
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            kind = "fix" if fix else "review"
+            time_stop = f"{kind} stopped at the {budget.timeout:,} s time limit"
             if config.workspace is not None:
                 terminate_reviewer(config)
             proc = subprocess.Popen(
@@ -226,12 +273,16 @@ def invoke(
                 start_new_session=True,
             )
             try:
-                deadline = time.monotonic() + config.timeout
+                deadline = time.monotonic() + budget.timeout
                 while proc.poll() is None:
                     if cancelled():
                         raise Cancelled
-                    if time.monotonic() >= deadline or out.tell() > 20_000_000:
-                        raise ReviewError("session timeout/output limit")
+                    if time.monotonic() >= deadline:
+                        if proc.poll() is None:
+                            raise ReviewError(time_stop)
+                        break
+                    if out.tell() > 20_000_000:
+                        raise ReviewError("session output limit")
                     time.sleep(0.2)
             finally:
                 if config.workspace is not None:
@@ -260,10 +311,19 @@ def invoke(
                     record(output, errors)
             if len(raw_output) > 20_000_000 or len(errors) > 1_000_000:
                 raise ReviewError("session output limit")
+            if proc.returncode == 3:
+                spend = response_spend(output)
+                spent = f"${spend:.2f} spent" if spend is not None else "spend unavailable"
+                raise ReviewError(
+                    f"{kind} stopped at the ${budget.cost:.2f} cost cap "
+                    f"({spent}; budget for {budget.changed_lines:,} changed lines)"
+                )
+            if any(line.startswith("Error: --max-time reached") for line in errors.splitlines()):
+                raise ReviewError(time_stop)
             if proc.returncode:
                 if provider_limited(output, errors):
                     raise RateLimited
-                raise ReviewError("OMP returned nonzero")
+                raise ReviewError(f"OMP exited with code {proc.returncode}")
             if not fix:
                 try:
                     parse_verdict(output)
@@ -272,6 +332,224 @@ def invoke(
                         raise RateLimited from None
                     raise
             return output
+
+
+@dataclass(frozen=True)
+class ReviewDiff:
+    prompt: str
+    full_chars: int
+    changed_lines: int
+
+
+def diff_inventory(numstat: str) -> dict[tuple[str, ...], int]:
+    """Key NUL-separated numstat counts by paths, including renames/copies."""
+    counts: dict[tuple[str, ...], int] = {}
+    entries = iter(numstat.split("\0"))
+    for entry in entries:
+        if not entry:
+            continue
+        added, deleted, path = entry.split("\t", 2)
+        paths = (path,) if path else (next(entries), next(entries))
+        lines = 0 if "-" in (added, deleted) else int(added) + int(deleted)
+        counts[paths] = counts.get(paths, 0) + lines
+    return counts
+
+
+def git_patch_path(path: str) -> str:
+    """Match Git's quoted patch-header paths (core.quotePath=true)."""
+    escapes = {
+        7: r"\a",
+        8: r"\b",
+        9: r"\t",
+        10: r"\n",
+        11: r"\v",
+        12: r"\f",
+        13: r"\r",
+        34: r"\"",
+        92: r"\\",
+    }
+    raw = path.encode("utf-8")
+    if all(32 <= byte < 127 and byte not in escapes for byte in raw):
+        return path
+    return (
+        '"'
+        + "".join(
+            escapes.get(byte, chr(byte) if 32 <= byte < 127 else f"\\{byte:03o}") for byte in raw
+        )
+        + '"'
+    )
+
+
+def grouped_patches(diff: str) -> dict[str, str]:
+    """A type change can emit multiple patch sections with the same path header."""
+    groups: dict[str, list[str]] = {}
+    for patch in re.split(r"(?m)(?=^diff --git )", diff):
+        if patch:
+            groups.setdefault(patch.partition("\n")[0], []).append(patch)
+    return {header: "".join(sections) for header, sections in groups.items()}
+
+
+@dataclass(frozen=True)
+class FileDiff:
+    stat: str
+    patch: str
+    is_data: bool = False
+
+    @property
+    def lines(self) -> int:
+        return self.patch.count("\n") + bool(self.patch and not self.patch.endswith("\n"))
+
+
+def data_file(paths: tuple[str, ...]) -> bool:
+    return any(
+        path.casefold().endswith((".json", ".jsonl", ".csv", ".svg", ".lock"))
+        or path.rsplit("/", 1)[-1] == "pnpm-lock.yaml"
+        for path in paths
+    )
+
+
+def file_diffs(
+    patches: dict[str, str], counts: dict[tuple[str, ...], int], stat: str
+) -> list[FileDiff]:
+    rows = stat.splitlines()[:-1]
+    files = []
+    for index, (paths, lines) in enumerate(counts.items()):
+        header = f"diff --git {git_patch_path('a/' + paths[0])} {git_patch_path('b/' + paths[-1])}"
+        patch = patches.pop(header, "")
+        # Git's stat and numstat rows have matching path order. If a row is
+        # missing, retain the identities and counts rather than losing evidence.
+        if len(rows) == len(counts):
+            name, separator, graph = rows[index].rpartition(" | ")
+            label = f"{name.strip()} | {graph.strip()}" if separator else rows[index].strip()
+        else:
+            label = f"{' -> '.join(paths)} | {lines} changed lines"
+        files.append(FileDiff(label + "\n", patch, data_file(paths)))
+    # Retain even patch headers not matched to numstat; count lines only from numstat.
+    files.extend(
+        FileDiff(f"{header} | stat unavailable\n", patch) for header, patch in patches.items()
+    )
+    return files
+
+
+def diff_note(omitted: int) -> str:
+    return (
+        f"[Diff shortened; {omitted} diff lines omitted or shortened; "
+        "read/grep the full file in the worktree if permitted.]\n"
+    )
+
+
+def hunk_excerpt(file: FileDiff, limit: int, *, include_note: bool = True) -> tuple[str, int]:
+    line_count = file.lines
+    remaining = limit - len(file.stat)
+    if include_note:
+        remaining -= len(diff_note(line_count))
+    if remaining <= 0:
+        note = diff_note(line_count) if include_note else ""
+        return file.stat + note, line_count
+    lines = file.patch.split("\n")
+    selected: dict[int, str] = {}
+
+    def hunk_rows(prefixes: tuple[str, ...]) -> Iterator[tuple[int, int]]:
+        header = None
+        for index, line in enumerate(lines):
+            if line.startswith("@@"):
+                header = index
+            elif line.startswith("diff --git "):
+                header = None
+            elif header is not None and line.startswith(prefixes):
+                yield header, index
+
+    def add(header: int, index: int, *, partial: bool = False) -> None:
+        nonlocal remaining
+        if index in selected:
+            return
+        title = lines[header]
+        if len(title) > 240:
+            title = title[:237] + "..."
+        header_cost = len(title) + 1 if header not in selected else 0
+        room = remaining - header_cost
+        text = lines[index]
+        if len(text) + 1 > room:
+            if not partial or room <= 4:
+                return
+            text = text[: room - 4] + "..."
+        if header_cost:
+            selected[header] = title
+        selected[index] = text
+        remaining -= header_cost + len(text) + 1
+
+    # Retain at least one changed line per hunk where possible, then spend
+    # the rest of the allowance on changes before considering context.
+    changed = ("+", "-")
+    for header, index in hunk_rows(changed):
+        if remaining <= 0:
+            break
+        if header not in selected:
+            add(header, index)
+    for prefixes in (changed, (" ",)):
+        for partial in (False, True):
+            for header, index in hunk_rows(prefixes):
+                if remaining <= 0:
+                    break
+                add(header, index, partial=partial)
+    kept = sum(text == lines[index] for index, text in selected.items())
+    omitted = line_count - kept
+    note = diff_note(omitted) if include_note else ""
+    excerpt = "".join(selected[index] + "\n" for index in sorted(selected))
+    return file.stat + note + excerpt, omitted
+
+
+def trim_diff(files: list[FileDiff], total: int, per_file: int) -> str:
+    # Preserve full patches until the overall cap requires trimming. Prefer
+    # large/data files and stop as soon as the prompt fits.
+    candidates = [file.patch or file.stat for file in files]
+    minima = [len(file.stat) + len(diff_note(file.lines)) for file in files]
+    remaining = total - sum(map(len, candidates))
+    shortened = []
+    for index in sorted(range(len(files)), key=lambda i: len(files[i].patch), reverse=True):
+        if remaining >= 0:
+            break
+        file = files[index]
+        if not file.is_data and len(file.patch) <= per_file:
+            continue
+        saved = len(candidates[index]) - minima[index]
+        if saved > 0:
+            shortened.append(index)
+            remaining += saved
+    if remaining >= 0:
+        # Choose the files to shorten before allocating the remaining chars,
+        # so an early large file cannot leave other shortened files starved.
+        for position, index in enumerate(shortened):
+            minimum = minima[index]
+            allowance = minimum + remaining // (len(shortened) - position)
+            excerpt, _ = hunk_excerpt(files[index], min(per_file, allowance))
+            candidates[index] = excerpt
+            remaining += minimum - len(excerpt)
+        return "".join(candidates)
+    total_lines = sum(file.lines for file in files)
+    remaining = total - sum(minima)
+    shared_note = remaining < 0
+    if shared_note:
+        # When repeating the note would crowd out file identities, share it.
+        minima = [len(file.stat) for file in files]
+        remaining = total - len(diff_note(total_lines)) - sum(minima)
+        if remaining < 0:
+            raise ReviewError("prompt diff cap too small for all changed-file stats")
+    selected = []
+    omitted = 0
+    for index, (file, minimum) in enumerate(zip(files, minima, strict=True)):
+        allowance = minimum + remaining // (len(files) - index)
+        if file.patch and len(file.patch) <= min(per_file, allowance):
+            text = file.patch
+        else:
+            text, missing = hunk_excerpt(
+                file, min(per_file, allowance), include_note=not shared_note
+            )
+            omitted += missing
+        selected.append(text)
+        remaining += minimum - len(text)
+    prefix = diff_note(omitted) if shared_note else ""
+    return prefix + "".join(selected)
 
 
 class Worktrees:
@@ -397,13 +675,42 @@ class Worktrees:
                 with self.locks[pr.repo]:
                     self._remove_job(mirror, job_dir, group, report)
 
-    def diff(self, pr: Pull, work: Path) -> str:
-        diff = self.git(
-            work, "diff", "--no-ext-diff", "--no-textconv", f"{pr.base_sha}...{pr.head}"
+    def diff(self, pr: Pull, work: Path) -> ReviewDiff:
+        args = (
+            "-c",
+            "core.quotePath=true",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--submodule=short",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
         )
-        if len(diff) > 400_000:
-            raise ReviewError("diff exceeds review size limit")
-        return diff
+        pinned = f"{pr.base_sha}...{pr.head}"
+        full = self.git(work, *args, "--patch", pinned)
+        limit = OUTSIDE_DIFF_LIMIT if pr.outside else self.config.prompt_diff_chars
+        if pr.outside and len(full) > limit:
+            raise ReviewError(f"diff too large for a read-only review: {len(full):,} characters")
+        counts = diff_inventory(self.git(work, *args, "--numstat", "-z", pinned))
+        lines = sum(counts.values())
+        if len(full) <= limit:
+            return ReviewDiff(full, len(full), lines)
+        stat = self.git(
+            work,
+            *args,
+            "--stat",
+            "--stat-width=8192",
+            "--stat-name-width=8192",
+            "--stat-graph-width=10",
+            pinned,
+        )
+        shortened = trim_diff(
+            file_diffs(grouped_patches(full), counts, stat),
+            self.config.prompt_diff_chars,
+            self.config.prompt_file_diff_chars,
+        )
+        return ReviewDiff(shortened, len(full), lines)
 
     def fix_commit(self, work: Path, pr: Pull) -> str | None:
         if self.git(work, "rev-parse", "HEAD").strip() != pr.head:
@@ -464,7 +771,13 @@ def issue_ref(url: str, repository: str) -> str:
 
 
 def build_receipt(
-    job: Job, result: dict[str, object], linked: set[str], *, outside: bool, diff_chars: int
+    job: Job,
+    result: dict[str, object],
+    linked: set[str],
+    *,
+    outside: bool,
+    diff_chars: int,
+    prompt_diff_chars: int,
 ) -> tuple[dict[str, object], list[str]]:
     """Bind identity and evidence, deriving required findings from receipt criteria."""
     problems: list[str] = []
@@ -473,7 +786,8 @@ def build_receipt(
             "id": "controller-diff",
             "command": "git diff --no-ext-diff --no-textconv base...head",
             "state": "observed",
-            "result": f"Controller captured {diff_chars} characters of pinned diff.",
+            "result": f"Controller captured {diff_chars} characters of pinned diff; "
+            f"{prompt_diff_chars} characters went into the prompt.",
         }
     ]
     checks = result["checks_run"]
