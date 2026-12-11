@@ -138,7 +138,6 @@ def decide(
     owned: bool,
     owners: tuple[str, ...],
     changes_requested: bool,
-    should_fix_pending: bool = False,
 ) -> Decision:
     guards = (
         (pr.open and not pr.draft, "not an open ready PR"),
@@ -153,6 +152,5 @@ def decide(
         (review, "bot review not successful"),
         (not owned, "CODEOWNERS path touched"),
         (not changes_requested, "changes requested or review state unknown"),
-        (not should_fix_pending, "Should fix items require a maintainer response"),
     )
     return Decision(tuple(reason for ok, reason in guards if not ok), owners)

@@ -84,6 +84,31 @@ def test_unmet_acceptance_cannot_support_pass_but_can_support_blocking(
     assert inspect(receipt).reported_verdict == "blocking"
 
 
+def test_version_2_requires_changes_for_unmet_or_unverified_criteria(
+    receipt: dict[str, Any],
+) -> None:
+    receipt["schema_version"] = 2
+    assert inspect(receipt).complete
+    receipt["verdict"] = "blocking"
+    assert "verdict: expected one of pass, changes_required" in inspect(receipt).problems
+    criterion = receipt["linked_issues"][0]["criteria"][0]
+    for outcome in ("unmet", "unverified"):
+        criterion["outcome"] = outcome
+        receipt["verdict"] = "pass"
+        problems = inspect(receipt).problems
+        assert f"pass verdict conflicts with {outcome} acceptance criterion" in " ".join(problems)
+        receipt["verdict"] = "changes_required"
+        result = inspect(receipt)
+        assert result.complete, result.problems
+        assert result.reported_verdict == "changes_required"
+
+
+@pytest.mark.parametrize("version", [0, 3, "2", None])
+def test_unknown_schema_version(receipt: dict[str, Any], version: object) -> None:
+    receipt["schema_version"] = version
+    assert "schema_version: expected integer version 1 or 2" in inspect(receipt).problems
+
+
 @pytest.mark.parametrize(
     "section,index,state",
     [

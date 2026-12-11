@@ -146,15 +146,18 @@ def verdict(
     state: str = "pass",
     *,
     outside: bool = False,
-    should_fix: bool = False,
+    major: bool = False,
     receipt: object | None = None,
-    blocking: list[str] | None = None,
+    blocker: list[str] | None = None,
+    critical: list[str] | None = None,
 ) -> str:
+    required = state == "changes_required" and not major and critical is None
     value: dict[str, object] = {
         "verdict": state,
-        "blocking": (["a defect"] if state == "blocking" else []) if blocking is None else blocking,
-        "should_fix": ["answer this"] if should_fix else [],
-        "suggestions": [],
+        "blocker": (["a defect"] if required else []) if blocker is None else blocker,
+        "critical": critical or [],
+        "major": ["fix this"] if major else [],
+        "minor": [],
         "checked_fine": [],
         "checks_run": [] if outside else ["git diff: inspected"],
         "limitations": [],
@@ -175,15 +178,21 @@ def verdict(
 
 def test_verdict_final_message_only() -> None:
     assert parse_verdict(verdict())["verdict"] == "pass"
-    assert parse_verdict(verdict("blocking"))["verdict"] == "blocking"
+    assert parse_verdict(verdict("changes_required"))["verdict"] == "changes_required"
+    # Critical and Major findings require changes as well as Blockers.
+    assert parse_verdict(verdict("changes_required", major=True))["major"] == ["fix this"]
+    assert parse_verdict(verdict("changes_required", critical=["leak"]))["critical"] == ["leak"]
     for bad in (
         "garbage",
         verdict().replace('"agent_end"', '"agent_start"'),
         verdict().replace("assistant", "toolResult"),
         verdict().replace("pass", "accept"),
-        verdict("blocking").replace("a defect", ""),
-        verdict(blocking=["unexpected"]),
-        verdict("blocking", blocking=[]),
+        verdict("blocking", blocker=["a defect"]),
+        verdict("changes_required").replace("a defect", ""),
+        verdict(blocker=["unexpected"]),
+        verdict(major=True),
+        verdict(critical=["leak"]),
+        verdict("changes_required", blocker=[]),
     ):
         with pytest.raises(ReviewError):
             parse_verdict(bad)
@@ -208,7 +217,6 @@ def test_merge_policy_all_independent_guards() -> None:
         {"review": False},
         {"owned": True},
         {"changes_requested": True},
-        {"should_fix_pending": True},
     )
     for change in changes:
         assert not decide(pr, **(args | change)).enable
@@ -280,7 +288,6 @@ class FakeGitHub(GitHub):
             "owned": False,
             "owners": [],
             "changes_requested": False,
-            "should_fix_pending": False,
         }
 
     def pull(self, repo: str, number: int) -> dict[str, object]:
@@ -302,11 +309,7 @@ class FakeGitHub(GitHub):
     def request(self, method: str, path: str, data: object = None, *, token: str = "") -> object:
         if "/statuses/" in path:
             assert isinstance(data, dict)
-            self.obs.update(
-                review=data["state"] == "success",
-                review_state=data["state"],
-                should_fix_pending="; should-fix" in str(data["description"]),
-            )
+            self.obs.update(review=data["state"] == "success", review_state=data["state"])
         self.writes.append((path, data))
         return {"data": {"mutation": {}}}
 
@@ -343,7 +346,6 @@ def test_proxy_exact_status_and_merge_guards(tmp_path: Path) -> None:
         ("review", False),
         ("owned", True),
         ("changes_requested", True),
-        ("should_fix_pending", True),
     ]:
         before = len(gh.writes)
         gh.obs[key] = value
@@ -412,7 +414,7 @@ def test_enable_merges_directly_only_when_clean_at_the_same_head(
         with pytest.raises(ValueError, match="GraphQL"):
             proxy.execute(rpc("enable"))
         assert merge not in gh.writes
-    gh.obs["should_fix_pending"] = True
+    gh.obs["review"] = False
     before = len(gh.writes)
     with pytest.raises(PermissionError):
         proxy.execute(rpc("enable"))
@@ -714,8 +716,10 @@ def test_github_observations_bind_gate_review_and_codeowners_to_head(tmp_path: P
     gh.creator = "Mathews-Tom"
     assert not gh.observations(pr, raw())["review"]
     gh.creator = gh.config.app_login
+    # Heads passed before the severities with Should fix items still need changes.
     gh.description = "pass; should-fix (procedure abc1234)"
-    assert gh.observations(pr, raw())["should_fix_pending"]
+    assert not gh.observations(pr, raw())["review"]
+    gh.description = "pass"
     gh.filename = "protected/test.py"
     owned = gh.observations(pr, raw())
     assert owned["owned"] and owned["owners"] == ["@Tom"]
@@ -888,7 +892,7 @@ def test_synchronize_disables_before_review_can_be_claimed(tmp_path: Path, bound
     ("outcome", "valid"),
     [("met", True), ("met", False), ("unverified", True), ("unmet", True), ("unmet", False)],
 )
-def test_worker_receipt_diagnostics_and_should_fix_hold(
+def test_worker_receipt_diagnostics_and_required_criteria(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, valid: bool
 ) -> None:
     monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
@@ -909,7 +913,8 @@ def test_worker_receipt_diagnostics_and_should_fix_hold(
             }
         ]
     }
-    transcript = verdict(should_fix=outcome == "met", receipt=mapping)
+    # The reviewer reports a pass; the controller turns criteria that are not met into findings.
+    transcript = verdict(receipt=mapping)
     exe = tmp_path / "fake-omp"
     exe.write_text("#!/usr/bin/env python3\nprint(" + repr(transcript) + ")\n")
     exe.chmod(0o700)
@@ -931,8 +936,10 @@ def test_worker_receipt_diagnostics_and_should_fix_hold(
     statuses = [data for path, data in gh.writes if path.endswith("/statuses/" + head)]
     assert len(statuses) == 1 and isinstance(statuses[0], dict)
     if valid:
-        assert statuses[0]["state"] == ("failure" if outcome == "unmet" else "success")
-        assert ("; should-fix" in statuses[0]["description"]) == (outcome != "unmet")
+        assert statuses[0]["state"] == ("success" if outcome == "met" else "failure")
+        assert statuses[0]["description"].startswith(
+            "pass (" if outcome == "met" else "changes_required ("
+        )
         assert not attempts[0]["receipt_problems"] and not report["failures"]
         bodies = [str(data) for op, data in gh.writes if op == "comment"]
         assert any(
@@ -943,13 +950,14 @@ def test_worker_receipt_diagnostics_and_should_fix_hold(
         if outcome == "unverified":
             assert any(
                 "**Issue #1:** 0 of 1 acceptance criteria met, 1 unverified." in body
-                and "### Should fix\n\n- #1: 'sample contains two' is unverified." in body
+                and body.startswith("## Spot64Bot review: CHANGES REQUIRED")
+                and "### Major\n\n- #1: 'sample contains two' is unverified." in body
                 for body in bodies
             )
         if outcome == "unmet":
             assert any(
-                body.startswith("## Spot64Bot review: FAIL")
-                and "### Blocking\n\n- #1: 'sample contains two' is not met. "
+                body.startswith("## Spot64Bot review: CHANGES REQUIRED")
+                and "### Blocker\n\n- #1: 'sample contains two' is not met. "
                 "Finish it, or change the closing keyword to Refs and narrow the issue."
                 in body
                 for body in bodies
@@ -959,7 +967,8 @@ def test_worker_receipt_diagnostics_and_should_fix_hold(
         assert "evidence reference missing" in statuses[0]["description"]
         assert any("evidence reference missing" in p for p in attempts[0]["receipt_problems"])
         assert report["failures"]
-    assert not any(op == "/graphql" for op, _ in gh.writes)
+    # Only a review with no required work turns on auto-merge.
+    assert any(op == "/graphql" for op, _ in gh.writes) == (outcome == "met" and valid)
 
 
 def test_receipt_controller_binds_identity_and_linked_url() -> None:
@@ -1742,7 +1751,7 @@ def test_approval_on_exact_head_with_machine_identity(tmp_path: Path) -> None:
     assert data["event"] == "APPROVE" and data["commit_id"] == HEAD
     assert all(
         word in data["body"]
-        for word in ("Gate", "Should-fix", "maintainers-team", "different", HEAD)
+        for word in ("Gate", "required review findings", "maintainers-team", "different", HEAD)
     )
     gh.current_reviews = [
         {"user": {"login": "machine-user"}, "state": "APPROVED", "commit_id": HEAD}
@@ -1772,7 +1781,8 @@ def test_approval_on_exact_head_with_machine_identity(tmp_path: Path) -> None:
         ("gate-head", "Gate not successful"),
         ("review", "bot review not successful"),
         ("creator", "bot review not successful"),
-        ("should-fix", "Should-fix pending"),
+        # A head passed with Should fix items before the severities still needs changes.
+        ("should-fix", "bot review not successful"),
         ("changes", "changes requested"),
         ("same-model", "distinct known"),
         ("unknown-model", "distinct known"),
@@ -1884,8 +1894,7 @@ def test_approvals_disabled_in_example_config() -> None:
 
 
 def test_approval_policy_guards_independently_observable(tmp_path: Path) -> None:
-    # Deliberately keep the authenticated review description valid even when
-    # Should-fix is pending: a redundant refusal must not mask a missing guard.
+    # Each observation is changed alone: a redundant refusal must not mask a missing guard.
     cfg = approvals_config(tmp_path)
     gh = ApprovalGitHub(cfg)
     pr = Pull.from_api(REPO, gh.pr)
@@ -1934,7 +1943,6 @@ def test_approval_policy_guards_independently_observable(tmp_path: Path) -> None
     for field, value, reason in (
         ("gate", False, "Gate not successful on head"),
         ("review", False, "bot review not successful on head"),
-        ("should_fix_pending", True, "Should-fix pending or unknown"),
         (
             "machine_dismissed",
             True,
@@ -2013,13 +2021,15 @@ def test_any_machine_approval_on_current_head_suppresses_reapproval(
     assert len(gh.approvals) == 1
 
 
-@pytest.mark.parametrize("verdict", ["pass", "blocking"])
+@pytest.mark.parametrize("verdict", ["pass", "changes_required"])
 def test_review_comment_keeps_findings_open_and_collapses_the_rest(verdict: str) -> None:
+    required = verdict == "changes_required"
     result: dict[str, object] = {
         "verdict": verdict,
-        "blocking": ["app.py:3: crashes; probe exited 1"] if verdict == "blocking" else [],
-        "should_fix": ["a.py:1: closes early </details> <b> & `list<int> && 2>&1`"],
-        "suggestions": ["name the test after its case", "ping @someone"],
+        "blocker": ["app.py:3: crashes; probe exited 1"] if required else [],
+        "critical": [],
+        "major": ["a.py:1: closes early </details> <b> & `list<int> && 2>&1`"] if required else [],
+        "minor": ["name the test after its case", "ping @someone"],
         "checked_fine": ["pytest: 2 passed"],
         "checks_run": ["pytest -q: 2 passed"],
         "limitations": [],
@@ -2029,15 +2039,18 @@ def test_review_comment_keeps_findings_open_and_collapses_the_rest(verdict: str)
         job, "m/model", "unknown", BASE, result, {"linked_issues": []}, outside=True, owned=True
     )
     lines = body.splitlines()
-    assert lines[0] == "## Spot64Bot review: " + ("PASS" if verdict == "pass" else "FAIL")
+    assert lines[0] == "## Spot64Bot review: " + ("CHANGES REQUIRED" if required else "PASS")
     assert f"`{HEAD[:7]}`" in lines[2] and f"blob/{BASE}/review-procedure.md" in lines[2]
-    blocking = "1" if verdict == "blocking" else "0"
-    assert "| Blocking | Should fix | Suggestions |" in body
-    assert f"| {blocking} | 1 | 2 |" in body
+    count = "1" if required else "0"
+    assert "| Blocker | Critical | Major | Minor |" in body
+    assert f"| {count} | 0 | {count} | 2 |" in body
     assert "**Issue " not in body
-    assert ("### Blocking" in body) == (verdict == "blocking")
-    assert "### Should fix" in body
-    assert "closes early ＜/details> ＜b> & `list＜int> && 2>&1`" in body
+    assert ("### Blocker" in body) == required
+    assert ("### Major" in body) == required
+    # Empty severities get no heading, and Minor findings never stay open.
+    assert "### Critical" not in body and "### Minor" not in body
+    if required:
+        assert "closes early ＜/details> ＜b> & `list＜int> && 2>&1`" in body
     assert "</details> <b>" not in body
     for crafted in (
         "`` </details> <details> `",
@@ -2054,7 +2067,7 @@ def test_review_comment_keeps_findings_open_and_collapses_the_rest(verdict: str)
         job, "m/model", "unknown", BASE, result, {"linked_issues": []}, outside=False, owned=False
     )
     assert "code-owner paths" not in plain
-    for title in ("Suggestions (2)", "Checked and fine (1)", "Checks run (1)", "Audit record"):
+    for title in ("Minor (2)", "Checked and fine (1)", "Checks run (1)", "Audit record"):
         assert f"<details><summary>{title}</summary>" in body
     assert "Limitations" not in body
     assert "@someone" not in body
@@ -2067,7 +2080,7 @@ def test_review_comment_keeps_findings_open_and_collapses_the_rest(verdict: str)
 )
 @pytest.mark.parametrize(
     ("outcome", "state"),
-    [("unmet", "blocking"), ("unmet", "pass"), ("unverified", "pass")],
+    [("unmet", "changes_required"), ("unmet", "pass"), ("unverified", "pass")],
 )
 def test_closed_issue_criteria_review(outcome: str, state: str, issue_repo: str, ref: str) -> None:
     scope = (
@@ -2090,7 +2103,7 @@ def test_closed_issue_criteria_review(outcome: str, state: str, issue_repo: str,
     result = parse_verdict(
         verdict(
             state,
-            blocking=[scope] if state == "blocking" else [],
+            blocker=[scope] if state == "changes_required" else [],
             receipt={"linked_issues": [{"index": 1, "criteria": criteria}]},
         )
     )
@@ -2105,11 +2118,11 @@ def test_closed_issue_criteria_review(outcome: str, state: str, issue_repo: str,
     assert not problems
     body = comment(job, "m/model", "unknown", BASE, result, receipt, outside=False, owned=False)
     if outcome == "unmet":
-        assert result["verdict"] == receipt["verdict"] == "blocking"
-        assert body.startswith("## Spot64Bot review: FAIL")
+        assert result["verdict"] == receipt["verdict"] == "changes_required"
+        assert body.startswith("## Spot64Bot review: CHANGES REQUIRED")
         first = (
             scope
-            if state == "blocking"
+            if state == "changes_required"
             else (
                 f"{ref}: 'sample contains two' is not met. "
                 "Finish it, or change the closing keyword to Refs and narrow the issue."
@@ -2119,15 +2132,18 @@ def test_closed_issue_criteria_review(outcome: str, state: str, issue_repo: str,
             f"{ref}: 'another criterion' is not met. "
             "Finish it, or change the closing keyword to Refs and narrow the issue."
         )
-        assert result["blocking"] == [first, second]
-        assert f"### Blocking\n\n- {first}\n- {second}" in body
+        assert result["blocker"] == [first, second]
+        assert f"### Blocker\n\n- {first}\n- {second}" in body
         assert f"**Issue {ref}:** 1 of 3 acceptance criteria met, 0 unverified." in body
     else:
-        assert result["should_fix"] == [
+        # An unverified criterion is required work, so the review does not pass.
+        assert result["verdict"] == receipt["verdict"] == "changes_required"
+        assert body.startswith("## Spot64Bot review: CHANGES REQUIRED")
+        assert result["major"] == [
             f"{ref}: 'sample contains two' is unverified. "
             "Provide evidence, or change the closing keyword to Refs and narrow the issue."
         ]
-        assert f"### Should fix\n\n- {ref}: 'sample contains two' is unverified." in body
+        assert f"### Major\n\n- {ref}: 'sample contains two' is unverified." in body
         assert f"**Issue {ref}:** 1 of 2 acceptance criteria met, 1 unverified." in body
 
 
@@ -2480,6 +2496,45 @@ def test_agent_exit_in_last_poll_window_keeps_its_outcome(
         assert run() == transcript + "\n"
 
 
+def test_major_finding_fails_review_and_reaches_fix_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
+    base, head = local_fixture(tmp_path)
+    exe = tmp_path / "fake-omp"
+    captured = tmp_path / "fix-request.md"
+    exe.write_text(
+        "#!/usr/bin/env python3\nimport shutil, sys\n"
+        "if 'edit' in sys.argv[sys.argv.index('--tools') + 1].split(','):\n"
+        f" shutil.copy(sys.argv[-1][1:], {str(captured)!r}); sys.exit(0)\n"
+        + f"print({verdict('changes_required', major=True)!r})\n"
+    )
+    exe.chmod(0o700)
+    cfg = replace(config(tmp_path), omp=str(exe), fix_enabled=True)
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    gh = FakeGitHub(cfg, item)
+    queue = Queue(tmp_path / "queue")
+    queue.ingest(
+        "delivery",
+        "pull_request",
+        {"action": "opened", "repository": {"full_name": REPO}, "pull_request": item},
+        cfg.repositories,
+    )
+    job = queue.claim()
+    assert job
+    Worker(cfg, queue, FakeClient(gh, cfg, head)).run_job(job)  # type: ignore[arg-type]
+    statuses = [data for path, data in gh.writes if "/statuses/" in path]
+    assert len(statuses) == 1 and statuses[0]["state"] == "failure"
+    assert str(statuses[0]["description"]).startswith("changes_required (procedure ")
+    bodies = [str(data) for op, data in gh.writes if op == "comment"]
+    assert bodies[0].startswith("## Spot64Bot review: CHANGES REQUIRED")
+    assert "### Major\n\n- fix this" in bodies[0]
+    request = captured.read_text()
+    assert "Blocker, Critical and Major findings" in request
+    assert request.endswith('{"blocker": [], "critical": [], "major": ["fix this"]}')
+
+
 @pytest.mark.parametrize("stop", ["cost", "time"])
 def test_fix_stop_preserves_named_error_and_published_review(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
@@ -2502,7 +2557,7 @@ def test_fix_stop_preserves_named_error_and_published_review(
         "#!/usr/bin/env python3\nimport sys\n"
         "if 'edit' in sys.argv[sys.argv.index('--tools') + 1].split(','):\n"
         + action
-        + f"print({verdict('blocking')!r})\n"
+        + f"print({verdict('changes_required')!r})\n"
     )
     exe.chmod(0o700)
     cfg = replace(config(tmp_path), omp=str(exe), fix_enabled=True)

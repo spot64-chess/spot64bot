@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Inspect an optional JSON companion to a human-readable review comment.
 
-Version 1 receipts bind the reviewer's reported verdict (pass or blocking) to a
-repository and full reviewed head. Each linked issue has an HTTPS GitHub issue
+A receipt binds the reviewer's reported verdict to a repository and full
+reviewed head. Version 2 verdicts are pass or changes_required; changes_required
+means a Blocker, Critical or Major finding is unresolved, and an unmet or
+unverified criterion requires it. Version 1 receipts, recorded before the
+severities, use pass or blocking. Each linked issue has an HTTPS GitHub issue
 URL and acceptance criteria with an outcome (met, unmet, unverified) and
 references to receipt-local evidence IDs. Each evidence entry has a unique ID,
 result/description, and a state:
@@ -41,12 +44,13 @@ REPOSITORY = r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+"
 HEAD = r"[a-f0-9]{40}"
 ISSUE = rf"https://github\.com/{REPOSITORY}/issues/[1-9][0-9]*"
 IDENTIFIER = r"[A-Za-z0-9][A-Za-z0-9_-]*"
-VERDICTS = ("pass", "blocking")
+VERDICTS = {1: ("pass", "blocking"), 2: ("pass", "changes_required")}
 
 
 @dataclass
 class Inspection:
     reported_verdict: str | None = None
+    schema_version: int | None = None
     problems: list[str] = field(default_factory=list)
 
     @property
@@ -188,6 +192,8 @@ class Inspection:
                     self.problem(ref_path, "failed check cannot support a met acceptance criterion")
         if outcome == "unmet" and self.reported_verdict == "pass":
             self.problem(path, "pass verdict conflicts with unmet acceptance criterion")
+        if outcome == "unverified" and self.reported_verdict == "pass" and self.schema_version == 2:
+            self.problem(path, "pass verdict conflicts with unverified acceptance criterion")
 
 
 def inspect_receipt(
@@ -210,8 +216,10 @@ def inspect_receipt(
         },
     )
     version = receipt.get("schema_version")
-    if type(version) is not int or version != 1:
-        inspection.problem("schema_version", "expected integer version 1")
+    if type(version) is int and version in VERDICTS:
+        inspection.schema_version = version
+    else:
+        inspection.problem("schema_version", "expected integer version 1 or 2")
     if not re.fullmatch(REPOSITORY, repository) or not re.fullmatch(HEAD, head):
         inspection.problem("expected identity", "invalid repository or full head")
     if any(not re.fullmatch(ISSUE, issue) for issue in linked_issues):
@@ -220,7 +228,9 @@ def inspect_receipt(
         inspection.problem("repository", "does not match expected repository")
     if inspection.text(receipt.get("reviewed_head"), "reviewed_head", HEAD) != head:
         inspection.problem("reviewed_head", "does not match expected head")
-    inspection.reported_verdict = inspection.choice(receipt.get("verdict"), "verdict", VERDICTS)
+    inspection.reported_verdict = inspection.choice(
+        receipt.get("verdict"), "verdict", VERDICTS[inspection.schema_version or 2]
+    )
     available = inspection.evidence(receipt)
     inspection.issues(receipt.get("linked_issues"), linked_issues, available)
     for index, item in enumerate(inspection.entries(receipt.get("limitations"), "limitations")):

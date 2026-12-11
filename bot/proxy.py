@@ -208,7 +208,6 @@ class Proxy:
                     owned=obs["owned"] is True,
                     owners=owners,
                     changes_requested=obs["changes_requested"] is not False,
-                    should_fix_pending=obs.get("should_fix_pending") is True,
                 )
                 if op == "enable":
                     if not decision.enable:
@@ -323,7 +322,7 @@ class Proxy:
             f"- Gate and Spot64Bot review passed on `{head}`.\n"
             f"- Recorded author model: `{evidence[0]}`; "
             f"fresh reviewer: `{evidence[1]}` (different).\n"
-            "- No outstanding Should-fix or requested changes.\n"
+            "- No required review findings or requested changes outstanding.\n"
             "- Every changed file is a lock refresh or patch-level dependency bump.\n"
             "- All paths are exclusively maintainers-team owned; no excluded paths.\n"
             "- Approval account is an active maintainers-team member."

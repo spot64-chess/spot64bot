@@ -22,6 +22,7 @@ from .proxy import Client
 from .queue import Job, Queue
 from .review import (
     PROMPTS,
+    REQUIRED,
     Cancelled,
     RateLimited,
     ReviewError,
@@ -94,7 +95,6 @@ class Worker:
             owned=obs["owned"] is True,
             owners=owners,
             changes_requested=obs["changes_requested"] is not False,
-            should_fix_pending=obs.get("should_fix_pending") is True,
         )
         self.queue.decision(job, result.reasons if bound else ("bot status not yet bound",))
         if bound:
@@ -232,11 +232,8 @@ class Worker:
             )
             url = str(self.call(job, "comment", body=body))
             state = "success" if result["verdict"] == "pass" else "failure"
-            verdict_label = str(result["verdict"])
-            if result["should_fix"]:
-                verdict_label += "; should-fix"
             description = (
-                f"{verdict_label} (procedure {str(procedure['commit'])[:7]}); "
+                f"{result['verdict']} (procedure {str(procedure['commit'])[:7]}); "
                 f"pr={job.number}; author={author_model}; reviewer={model}"
             )
             self.call(
@@ -269,9 +266,8 @@ class Worker:
                         )
                         return
                     self.require_current(job)
-                    fix_prompt = (
-                        (PROMPTS / "fix.md").read_text() + "\n" + json.dumps(result["blocking"])
-                    )
+                    required = {key: result[key] for key in REQUIRED}
+                    fix_prompt = (PROMPTS / "fix.md").read_text() + "\n" + json.dumps(required)
                     invoke(
                         self.config,
                         models[-1],

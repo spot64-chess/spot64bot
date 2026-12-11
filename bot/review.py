@@ -34,13 +34,17 @@ from .queue import Job
 PROMPTS = Path(__file__).parent / "prompts"
 OUTSIDE_DIFF_LIMIT = 400_000
 SECTIONS = (
-    "blocking",
-    "should_fix",
-    "suggestions",
+    "blocker",
+    "critical",
+    "major",
+    "minor",
     "checked_fine",
     "checks_run",
     "limitations",
 )
+# Findings that must be resolved before a review can pass.
+REQUIRED = SECTIONS[:3]
+VERDICTS = ("pass", "changes_required")
 RATE_LIMIT = re.compile(r"\b429\b|rate.limit|quota exceeded|usage limit|resource_exhausted", re.I)
 
 
@@ -85,20 +89,22 @@ def parse_verdict(output: str) -> dict[str, object]:
         result = object_dict(json.loads(match[1], object_pairs_hook=unique_object))
     except ValueError as error:
         raise ReviewError("malformed verdict") from error
-    if set(result) != {"verdict", "receipt", *SECTIONS} or result["verdict"] not in (
-        "pass",
-        "blocking",
-    ):
+    if set(result) != {"verdict", "receipt", *SECTIONS} or result["verdict"] not in VERDICTS:
         raise ReviewError("wrong verdict shape")
     for section in SECTIONS:
         item = result[section]
         if not isinstance(item, list) or not all(isinstance(s, str) and s.strip() for s in item):
             raise ReviewError("invalid verdict section")
-    if (result["verdict"] == "blocking") != bool(result["blocking"]):
-        raise ReviewError("inconsistent blocking verdict")
+    if (result["verdict"] == "changes_required") != required_findings(result):
+        raise ReviewError("verdict inconsistent with required findings")
     if result["receipt"] is not None:
         object_dict(result["receipt"])
     return result
+
+
+def required_findings(result: dict[str, object]) -> bool:
+    """Whether any Blocker, Critical or Major finding is unresolved."""
+    return any(result[key] for key in REQUIRED)
 
 
 def named_models(models: tuple[str, ...], author_text: str) -> tuple[str, ...]:
@@ -825,9 +831,9 @@ def build_receipt(
                 problems.append(f"receipt.linked_issues[{index}]: invalid issue index")
                 continue
             issues.append({"url": urls[position - 1], "criteria": item["criteria"]})
-    blocking = result["blocking"]
-    should_fix = result["should_fix"]
-    assert isinstance(blocking, list) and isinstance(should_fix, list)
+    blocker = result["blocker"]
+    major = result["major"]
+    assert isinstance(blocker, list) and isinstance(major, list)
     for issue in issues:
         ref = issue_ref(str(issue["url"]), job.repo)
         criteria = issue["criteria"]
@@ -839,22 +845,24 @@ def build_receipt(
                 continue
             prefix = f"{ref}: '{criterion['criterion']}'"
             if criterion.get("outcome") == "unmet":
-                result["verdict"] = "blocking"
                 scope = f"{prefix} is not met"
-                if not any(str(item).startswith((scope + ".", scope + " (")) for item in blocking):
-                    blocking.append(
+                if not any(str(item).startswith((scope + ".", scope + " (")) for item in blocker):
+                    blocker.append(
                         f"{scope}. Finish it, or change the closing keyword to Refs "
                         "and narrow the issue."
                     )
             elif criterion.get("outcome") == "unverified":
-                should_fix.append(
+                major.append(
                     f"{prefix} is unverified. "
                     "Provide evidence, or change the closing keyword to Refs and narrow the issue."
                 )
+    # Criteria the controller added above can turn a pass into changes required.
+    if required_findings(result):
+        result["verdict"] = "changes_required"
     limitations = result["limitations"]
     assert isinstance(limitations, list)
     receipt: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "repository": job.repo,
         "reviewed_head": job.head,
         "verdict": result["verdict"],
@@ -901,9 +909,10 @@ def comment(
         zip(
             SECTIONS,
             (
-                "Blocking",
-                "Should fix",
-                "Suggestions",
+                "Blocker",
+                "Critical",
+                "Major",
+                "Minor",
                 "Checked and fine",
                 "Checks run",
                 "Limitations",
@@ -911,10 +920,10 @@ def comment(
             strict=True,
         )
     )
-    counted = SECTIONS[:3]
+    counted = SECTIONS[:4]
     link = f"https://github.com/spot64-chess/.github/blob/{procedure}/review-procedure.md"
     parts = [
-        f"## Spot64Bot review: {'PASS' if result['verdict'] == 'pass' else 'FAIL'}",
+        f"## Spot64Bot review: {'PASS' if result['verdict'] == 'pass' else 'CHANGES REQUIRED'}",
         f"Reviewed `{job.head[:7]}` under the [organisation review procedure]({link}) "
         f"(`{procedure[:7]}`) · {model} · author model: {author_model}",
     ]
@@ -939,11 +948,11 @@ def comment(
         "|" + "---|" * len(counted) + "\n"
         "| " + " | ".join(str(len(items(k))) for k in counted) + " |"
     )
-    # Findings that need action stay open, and only when there are any.
-    for key in SECTIONS[:2]:
+    # Findings that must be resolved stay open, and only when there are any.
+    for key in REQUIRED:
         if entries := items(key):
             parts += [f"### {titles[key]}", "\n".join(entries)]
-    for key in SECTIONS[2:]:
+    for key in SECTIONS[len(REQUIRED) :]:
         if entries := items(key):
             parts += collapsed(f"{titles[key]} ({len(entries)})", "\n".join(entries))
     # The receipt is long, and nothing reads it back from the comment.

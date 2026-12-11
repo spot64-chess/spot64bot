@@ -149,9 +149,12 @@ class GitHub:
                 machine_states.add(state)
         return {
             "gate": bool(gate) and all(c["conclusion"] == "success" for c in gate),
-            "review": own_review and review.get("state") == "success",
+            # A head passed before Major findings failed reviews (`pass; should-fix`)
+            # still has required work, so it does not count as a passing review.
+            "review": own_review
+            and review.get("state") == "success"
+            and "; should-fix" not in str(review.get("description")),
             "review_state": review.get("state") if own_review else None,
-            "should_fix_pending": own_review and "; should-fix" in str(review.get("description")),
             "review_description": review.get("description") if own_review else None,
             "machine_approved": "APPROVED" in machine_states,
             "machine_dismissed": "DISMISSED" in machine_states,

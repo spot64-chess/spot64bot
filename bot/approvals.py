@@ -214,7 +214,6 @@ def approval_reasons(
         ),
         (observations.get("gate") is True, "Gate not successful on head"),
         (observations.get("review") is True, "bot review not successful on head"),
-        (observations.get("should_fix_pending") is False, "Should-fix pending or unknown"),
         (
             observations.get("machine_dismissed") is False,
             "machine review was dismissed on this head or history is unknown",
