@@ -15,7 +15,6 @@ set -euo pipefail
 ROOT=/opt/spot64bot
 CHECKOUT=$ROOT/checkout
 PY=$ROOT/runtime/bin/python
-REMOTE=https://github.com/spot64-chess/.github.git
 SERVICES=(proxy serve)
 PORTS=(8766 8765)
 
@@ -27,19 +26,22 @@ die() {
 
 git_ro() { git -c safe.directory="$CHECKOUT" -C "$CHECKOUT" "$@"; }
 
-# Seconds the oldest process of a service account has been running; empty when none runs.
+# The PID launchd runs for a service; empty when it is not running.
+service_pid() {
+  launchctl print "system/org.spot64.bot.$1" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }'
+}
+
+# Seconds the service's launchd process has been running; empty when it is not running.
 running_seconds() {
-  local pids
-  pids=$(pgrep -u "_spot64$1" || true)
-  [[ -n $pids ]] || return 0
+  local pid
+  pid=$(service_pid "$1")
+  [[ -n $pid ]] || return 0
   # etime is [[dd-]hh:]mm:ss.
-  # shellcheck disable=SC2086 # one ps argument per pid
-  ps -o etime= -p ${pids//$'\n'/,} | awk '
+  ps -o etime= -p "$pid" | awk '
     { n = split($1, part, /[-:]/); s = part[n] + 60 * part[n - 1]
       if (n >= 3) s += 3600 * part[n - 2]
       if (n == 4) s += 86400 * part[1]
-      if (s > max) max = s }
-    END { if (NR) print max }'
+      print s }'
 }
 
 webhook_status() {
@@ -73,8 +75,9 @@ health() {
 check() {
   local deployed latest
   deployed=$(git_ro rev-parse HEAD)
-  latest=$(git ls-remote "$REMOTE" refs/heads/main | cut -f1)
-  [[ -n $latest ]] || die "could not read main from $REMOTE"
+  # The same remote the deploy fetches from, so both modes agree about main.
+  latest=$(git_ro ls-remote origin refs/heads/main | cut -f1)
+  [[ -n $latest ]] || die "could not read main from the checkout's origin"
   say "deployed: $deployed"
   say "main:     $latest"
   if [[ $deployed == "$latest" ]]; then say "The deployed commit is main."; else
@@ -97,21 +100,30 @@ protect() {
   chmod -R go-w "$CHECKOUT" "$ROOT/runtime"
 }
 
+# Import what launchd runs (`python -m bot`): its entry point loads the service,
+# proxy, queue, review and config modules, so a broken one fails here.
 imports_ok() {
   local service
   for service in "${SERVICES[@]}"; do
-    (cd "$CHECKOUT" && sudo -H -u "_spot64$service" "$PY" -c 'import bot') || return 1
+    (cd "$CHECKOUT" && sudo -H -u "_spot64$service" "$PY" -c 'import bot.__main__') || return 1
   done
 }
 
+# Each step is checked explicitly: callers test the result, which turns off set -e here.
 switch_to() {
-  git -C "$CHECKOUT" checkout --quiet --detach "$1"
-  if [[ $2 == yes ]]; then sync_runtime; fi
+  git -C "$CHECKOUT" checkout --quiet --detach "$1" || return 1
+  if [[ $2 == yes ]]; then sync_runtime || return 1; fi
   protect
 }
 
+restore() {
+  say "Restoring $1."
+  switch_to "$1" "$2" || die "could not restore $1; fix $CHECKOUT before the services restart"
+}
+
 deploy() {
-  local target=$1 force=$2 current main deps restarted service seconds waited
+  local target=$1 force=$2 current main deps restarted service waited index pid seconds
+  local -a before=()
 
   [[ $EUID -eq 0 ]] || die "run with sudo, or use --check"
   [[ -z $(git -C "$CHECKOUT" status --porcelain) ]] || die "$CHECKOUT has local changes"
@@ -139,16 +151,23 @@ deploy() {
       say "  (not a fast-forward of the deployed commit)"
     fi
   fi
-  deps=no
+  # --force also resyncs the runtime, which repairs a runtime left behind by a failed sync.
+  deps=$force
   git -C "$CHECKOUT" diff --quiet "$current" "$target" -- pyproject.toml uv.lock || deps=yes
 
-  switch_to "$target" "$deps"
+  if ! switch_to "$target" "$deps"; then
+    restore "$current" "$deps"
+    die "deploy of $target failed; $current is checked out and the services were not restarted"
+  fi
   if ! imports_ok; then
-    say "The new code does not import for a service account; restoring $current."
-    switch_to "$current" "$deps"
+    say "The new code does not import for a service account."
+    restore "$current" "$deps"
     die "deploy of $target failed; $current is checked out and the services were not restarted"
   fi
 
+  for service in "${SERVICES[@]}"; do
+    before+=("$(service_pid "$service")")
+  done
   restarted=$(date +%s)
   for service in "${SERVICES[@]}"; do
     launchctl kickstart -k "system/org.spot64.bot.$service"
@@ -159,10 +178,14 @@ deploy() {
   done
 
   [[ $(git -C "$CHECKOUT" rev-parse HEAD) == "$target" ]] || die "checkout is not at $target"
-  for service in "${SERVICES[@]}"; do
+  for index in "${!SERVICES[@]}"; do
+    service=${SERVICES[index]}
+    pid=$(service_pid "$service")
     seconds=$(running_seconds "$service")
-    [[ -n $seconds && $seconds -le $(($(date +%s) - restarted + 2)) ]] \
-      || die "$service did not restart (running ${seconds:-no process}s, waited ${waited}s)"
+    if [[ -z $pid || $pid == "${before[index]}" || -z $seconds ]] \
+      || ((seconds > $(date +%s) - restarted + 2)); then
+      die "$service did not restart (pid ${pid:-none}, before ${before[index]:-none}, waited ${waited}s)"
+    fi
   done
   say "Deployed $target; proxy and serve restarted."
   health || die "a service check failed after the restart"
