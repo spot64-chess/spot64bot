@@ -24,15 +24,28 @@ class Job:
     attempts: int
 
 
+def base_changed(event: str, data: dict[str, object]) -> bool:
+    """A pull request was retargeted; its review and merge check used the old base."""
+    return (
+        event == "pull_request"
+        and data.get("action") == "edited"
+        and "base" in object_dict(data.get("changes") or {})
+    )
+
+
 def route(event: str, data: dict[str, object]) -> list[tuple[int, str, str]]:
     action = data.get("action")
-    if event == "pull_request" and action in (
-        "opened",
-        "synchronize",
-        "reopened",
-        "ready_for_review",
-        "converted_to_draft",
-        "closed",
+    if event == "pull_request" and (
+        action
+        in (
+            "opened",
+            "synchronize",
+            "reopened",
+            "ready_for_review",
+            "converted_to_draft",
+            "closed",
+        )
+        or base_changed(event, data)
     ):
         pr = object_dict(data["pull_request"])
         head = str(object_dict(pr["head"])["sha"])
@@ -77,6 +90,8 @@ class Queue:
                     job_id INTEGER, attempt INTEGER, model TEXT, phase TEXT,
                     stdout_path TEXT, stderr_path TEXT, receipt_problems TEXT NOT NULL DEFAULT '[]',
                     PRIMARY KEY(job_id,attempt,model,phase));
+                CREATE TABLE IF NOT EXISTS rate_limits(
+                    job_id INTEGER PRIMARY KEY, count INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS cleanup_errors(
                     id INTEGER PRIMARY KEY, job_id INTEGER, attempt INTEGER,
                     detail TEXT, created REAL);
@@ -94,7 +109,7 @@ class Queue:
 
     def recover(self) -> None:
         with self.connect() as db:
-            db.execute("UPDATE jobs SET state='queued' WHERE state='running'")
+            db.execute("UPDATE jobs SET state='queued' WHERE state IN ('running','restart')")
 
     def delivery_seen(self, delivery: str) -> bool:
         with self.connect() as db:
@@ -149,22 +164,43 @@ class Queue:
                 ).rowcount
             ):
                 return False
+            if not replay and repo in allowed and base_changed(event, data):
+                pr = object_dict(data["pull_request"])
+                if pr.get("draft"):
+                    # A draft is not reviewed. Cancel this head's earlier review
+                    # so ready_for_review reviews it again on the new base.
+                    db.execute(
+                        "UPDATE jobs SET state='cancelled' WHERE repo=? AND number=? "
+                        "AND head=? AND kind='review'",
+                        (repo, int(str(pr["number"])), str(object_dict(pr["head"])["sha"])),
+                    )
             for number, head, kind in tasks:
                 if kind == "review" and not replay and data.get("action") == "synchronize":
                     # Use GitHub's causal previous head, not delivery ordering.
                     # Delayed webhooks cannot cancel a newer unrelated head.
                     db.execute(
                         "UPDATE jobs SET state='cancelled' WHERE repo=? AND number=? "
-                        "AND head=? AND state IN ('queued','running')",
+                        "AND head=? AND state IN ('queued','running','restart')",
                         (repo, number, data.get("before")),
                     )
                 if kind == "cancel":
                     db.execute(
                         "UPDATE jobs SET state='cancelled' WHERE repo=? AND number=? "
-                        "AND state IN ('queued','running')",
+                        "AND state IN ('queued','running','restart')",
                         (repo, number),
                     )
                     kind = "policy"
+                if kind == "review" and not replay and base_changed(event, data):
+                    # Review this head again against the new base, whatever the
+                    # earlier review's state. A running review is cancelled and
+                    # queued again when its worker finishes, so one head never
+                    # has two reviews running at once.
+                    db.execute(
+                        "UPDATE jobs SET state=CASE WHEN state IN ('running','restart') "
+                        "THEN 'restart' ELSE 'queued' END, due=0, detail='' "
+                        "WHERE repo=? AND number=? AND head=? AND kind='review'",
+                        (repo, number, head),
+                    )
                 if kind == "review" and (
                     replay or data.get("action") in ("reopened", "ready_for_review")
                 ):
@@ -172,6 +208,18 @@ class Queue:
                     db.execute(
                         "UPDATE jobs SET state='queued', due=0 WHERE repo=? AND number=? "
                         f"AND head=? AND kind='review' AND state IN {states}",
+                        (repo, number, head),
+                    )
+                if kind == "review" and (
+                    replay
+                    or data.get("action") in ("reopened", "ready_for_review")
+                    or base_changed(event, data)
+                ):
+                    # A review queued again starts with its full rate-limit retries;
+                    # attempts keeps counting claims, so it cannot be the budget.
+                    db.execute(
+                        "DELETE FROM rate_limits WHERE job_id IN (SELECT id FROM jobs "
+                        "WHERE repo=? AND number=? AND head=? AND kind='review')",
                         (repo, number, head),
                     )
                 # Many check-run, suite and workflow events refer to the same
@@ -195,8 +243,30 @@ class Queue:
         with self.connect() as db:
             db.execute(
                 "UPDATE jobs SET state='cancelled' WHERE repo=? AND number=? AND head<>? "
-                "AND state IN ('queued','running')",
+                "AND state IN ('queued','running','restart')",
                 (repo, number, current),
+            )
+
+    def rate_limited(self, job: Job) -> int:
+        """Count a provider rate limit for this review; return the count so far."""
+        with self.connect() as db:
+            row = db.execute(
+                "INSERT INTO rate_limits VALUES(?,1) ON CONFLICT(job_id) "
+                "DO UPDATE SET count=count+1 RETURNING count",
+                (job.id,),
+            ).fetchone()
+            return int(row[0])
+
+    def review_pending(self, job: Job) -> bool:
+        """Another review of this head is queued, running or restarting."""
+        with self.connect() as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM jobs WHERE repo=? AND number=? AND head=? AND kind='review' "
+                    "AND (state IN ('queued','restart') OR (state='running' AND id<>?))",
+                    (job.repo, job.number, job.head, job.id),
+                ).fetchone()
+                is not None
             )
 
     def replay(self, delivery: str, allowed: frozenset[str]) -> bool:
@@ -240,6 +310,9 @@ class Queue:
             db.execute(
                 "UPDATE jobs SET state=?,detail=?,due=? WHERE id=? AND state='running'",
                 (state, detail, time.time() + delay, job.id),
+            )
+            db.execute(
+                "UPDATE jobs SET state='queued', due=0 WHERE id=? AND state='restart'", (job.id,)
             )
 
     def fix_round(self, repo: str, number: int) -> int | None:

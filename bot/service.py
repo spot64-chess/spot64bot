@@ -19,7 +19,7 @@ from .config import Config
 from .isolation import review_identity
 from .policy import Pull, decide, object_dict, objects
 from .proxy import Client
-from .queue import Job, Queue
+from .queue import Job, Queue, base_changed
 from .review import (
     PROMPTS,
     REQUIRED,
@@ -81,6 +81,13 @@ class Worker:
             if bound and current.auto_merge:
                 self.call(job, "disable")
             return
+        if self.queue.review_pending(job):
+            # The head's spot64/review status may come from a review on an
+            # earlier base; wait for the review that is coming.
+            self.queue.decision(job, ("review of this head pending",))
+            if bound and current.auto_merge:
+                self.call(job, "disable")
+            return
         obs = object_dict(self.call(job, "observations"))
         raw_owners = obs["owners"]
         if not isinstance(raw_owners, list):
@@ -135,11 +142,12 @@ class Worker:
         except sqlite3.Error as exc:
             log("cleanup_error_record_failed", job=job.id, reason=type(exc).__name__)
 
-    def require_current(self, job: Job) -> Pull:
+    def require_current(self, job: Job, base: str | None = None) -> Pull:
+        """Cancel unless the PR is still open at this head and, when given, on this base."""
         if self.cancelled(job):
             raise Cancelled
         pr = self.pull(job)
-        if pr.head != job.head or pr.draft or not pr.open:
+        if pr.head != job.head or pr.draft or not pr.open or base not in (None, pr.base):
             raise Cancelled
         return pr
 
@@ -219,7 +227,8 @@ class Worker:
             self.queue.receipt_problems(job, model, problems)
             if problems:
                 raise ReviewError("Invalid receipt: " + "; ".join(problems))
-            self.require_current(job)
+            # A retarget during the review leaves a verdict on the old base.
+            self.require_current(job, pr.base)
             body = comment(
                 job,
                 model,
@@ -265,7 +274,7 @@ class Worker:
                             body="Spot64Bot stopped: the three fix rounds are exhausted.",
                         )
                         return
-                    self.require_current(job)
+                    self.require_current(job, pr.base)
                     required = {key: result[key] for key in REQUIRED}
                     fix_prompt = (PROMPTS / "fix.md").read_text() + "\n" + json.dumps(required)
                     invoke(
@@ -305,9 +314,10 @@ class Worker:
             self.queue.finish(job, "error", f"post-review: {exc}")
             log("post_review_error", job=job.id, reason=str(exc))
         except RateLimited:
-            if job.attempts < 5:
+            limited = self.queue.rate_limited(job)
+            if limited < 5:
                 self.queue.finish(
-                    job, "queued", "provider rate limited", min(1800, 60 * 2 ** (job.attempts - 1))
+                    job, "queued", "provider rate limited", min(1800, 60 * 2 ** (limited - 1))
                 )
                 return
             self.fail(job, "provider retry limit")
@@ -317,6 +327,12 @@ class Worker:
             self.fail(job, type(exc).__name__)
 
     def fail(self, job: Job, reason: str) -> None:
+        if self.cancelled(job):
+            # A review restarted, superseded or stopped while it ran: the error
+            # is not the pull request's, and its row is already handled.
+            self.queue.finish(job, "queued" if self.stop.is_set() else "cancelled", reason)
+            log("job_cancelled", job=job.id, reason=reason)
+            return
         if job.kind == "review":
             try:
                 self.require_current(job)
@@ -375,12 +391,13 @@ def webhook_handler(
                 repo = str(object_dict(data.get("repository", {})).get("full_name", ""))
                 if (
                     event == "pull_request"
-                    and data.get("action") == "synchronize"
+                    and (data.get("action") == "synchronize" or base_changed(event, data))
                     and repo in config.bound
                 ):
-                    # Do not enqueue a review until the exact new head has had
-                    # its existing auto-merge disabled. This path does not wait
-                    # for a worker and duplicate deliveries do not undo later reviews.
+                    # Do not enqueue a review until the exact new head, or the head
+                    # on its new base, has had its existing auto-merge disabled.
+                    # This path does not wait for a worker and duplicate deliveries
+                    # do not undo later reviews.
                     with sync_lock:
                         if queue.delivery_seen(delivery):
                             accepted = False
@@ -393,7 +410,7 @@ def webhook_handler(
                                     raise RuntimeError("proxy client unavailable")
                                 client.call("disable", repo, number, head)
                             except (OSError, RuntimeError):
-                                log("synchronize_disable_unavailable", delivery=delivery, repo=repo)
+                                log("review_disable_unavailable", delivery=delivery, repo=repo)
                                 self.send_error(503)
                                 return
                             accepted = queue.ingest(delivery, event, data, config.repositories)
