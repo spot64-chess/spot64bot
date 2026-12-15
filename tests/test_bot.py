@@ -849,6 +849,44 @@ def test_enabled_fix_push_imports_only_signed_child_commit(tmp_path: Path) -> No
         proxy.execute({**rpc("push", commit=commit), "head": head})
 
 
+def test_mirror_fetches_only_new_history_for_the_next_review(tmp_path: Path) -> None:
+    # Fetch negotiation offers only refs as known history: a mirror without
+    # one downloads the whole repository for every review.
+    base, head = local_fixture(tmp_path)
+    cfg = config(tmp_path)
+    trees = Worktrees(cfg)
+    mirror = cfg.work_root / "mirrors" / (REPO.split("/")[1] + ".git")
+
+    def git(repo: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def review(number: int, sha: str) -> None:
+        item = raw(sha)
+        item.update(number=number, base={"ref": "main", "sha": base})
+        with trees.checkout(Pull.from_api(REPO, item)):
+            pass
+
+    review(1, head)
+    # Keep every download as its own pack so the second one can be inspected.
+    git(mirror, "config", "fetch.unpackLimit", "1")
+    git(mirror, "config", "gc.auto", "0")
+    packs = set((mirror / "objects" / "pack").glob("*.idx"))
+    work = tmp_path / "repo"
+    (work / "sample").write_text("three\n")
+    git(work, "commit", "-qam", "second pull request")
+    git(work, "push", "-q", str(tmp_path / "origin" / REPO) + ".git", "HEAD:refs/pull/2/head")
+    review(2, git(work, "rev-parse", "HEAD"))
+    (new,) = set((mirror / "objects" / "pack").glob("*.idx")) - packs
+    downloaded = subprocess.run(
+        ["git", "show-index"], input=new.read_bytes(), check=True, capture_output=True
+    ).stdout.decode()
+    assert base not in downloaded
+    git(mirror, "gc", "--prune=now", "--quiet")
+    git(mirror, "cat-file", "-e", f"{base}^{{commit}}")
+
+
 def test_github_observations_bind_gate_review_and_codeowners_to_head(tmp_path: Path) -> None:
     class Observations(GitHub):
         def __init__(self) -> None:

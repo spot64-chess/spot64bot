@@ -645,6 +645,9 @@ class Worktrees:
             self.git(mirror, "fetch", "--no-tags", url, f"refs/pull/{pr.number}/head", pr.base_sha)
             if self.git(mirror, "rev-parse", "FETCH_HEAD").strip() != pr.head:
                 raise Cancelled
+            # A fetch offers only refs as known history, so without one every
+            # review downloads the whole repository again.
+            self.git(mirror, "update-ref", "refs/bot/base", pr.base_sha)
             # Retrying cleanup is safe only while this UID has no active job.
             if group is not None:
                 terminate_reviewer(self.config)
