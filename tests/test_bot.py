@@ -2394,7 +2394,7 @@ def test_review_budget_scales_with_changed_lines(
         ("max_cost_ceiling_usd", "2.99"),
         ("max_cost_ceiling_usd", "nan"),
         ("timeout_per_1k_lines_seconds", "-1"),
-        ("timeout_ceiling_seconds", "899"),
+        ("timeout_ceiling_seconds", "1799"),
         ("prompt_diff_chars", "0"),
         ("prompt_file_diff_chars", "-1"),
     ],
@@ -2430,7 +2430,7 @@ def test_budget_config_defaults_and_zero_rates(tmp_path: Path) -> None:
     path.write_text("max_cost_per_1k_lines_usd = 0.0\ntimeout_per_1k_lines_seconds = 0\n" + source)
     cfg = Config.load(path)
     budget = review.review_budget(cfg, 20_000)
-    assert (budget.cost, budget.timeout) == (3, 900)
+    assert (budget.cost, budget.timeout) == (3, 1800)
 
 
 def test_legacy_high_review_bases_get_compatible_default_ceilings(tmp_path: Path) -> None:
@@ -2441,7 +2441,7 @@ def test_legacy_high_review_bases_get_compatible_default_ceilings(tmp_path: Path
         if not line.startswith(("max_cost_ceiling_usd =", "timeout_ceiling_seconds ="))
     )
     source = source.replace("max_cost_usd = 3.0", "max_cost_usd = 25.0")
-    source = source.replace("timeout_seconds = 900", "timeout_seconds = 3600")
+    source = source.replace("timeout_seconds = 1800", "timeout_seconds = 3600")
     path = tmp_path / "config.toml"
     path.write_text(source)
     cfg = Config.load(path)

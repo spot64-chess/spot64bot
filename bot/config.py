@@ -97,7 +97,7 @@ class Config:
         if not models:
             raise ValueError("at least one model required")
         concurrency = int(data.get("concurrency", 2))
-        timeout = int(data.get("timeout_seconds", 900))
+        timeout = int(data.get("timeout_seconds", 1800))
         cost = float(data.get("max_cost_usd", 3))
         cost_rate = float(data.get("max_cost_per_1k_lines_usd", 2.0))
         cost_ceiling = float(data.get("max_cost_ceiling_usd", max(15.0, cost)))
