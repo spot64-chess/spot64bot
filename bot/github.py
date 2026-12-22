@@ -102,6 +102,22 @@ class GitHub:
     def pull(self, repo: str, number: int) -> dict[str, object]:
         return object_dict(self.get(repo, f"pulls/{number}"))
 
+    def branch_tip(self, repo: str, branch: str) -> str:
+        item = object_dict(self.get(repo, f"git/ref/heads/{quote(branch, safe='/')}"))
+        target = object_dict(item["object"])
+        sha = str(target.get("sha"))
+        if (
+            item.get("ref") != f"refs/heads/{branch}"
+            or target.get("type") != "commit"
+            or not re.fullmatch(r"[0-9a-f]{40}", sha)
+        ):
+            raise ValueError("unexpected GitHub branch tip")
+        return sha
+
+    def has_stacked_children(self, pr: Pull) -> bool:
+        branch = quote(pr.branch, safe="")
+        return bool(objects(self.get(pr.repo, f"pulls?state=open&base={branch}&per_page=1")))
+
     def contents(self, repo: str, path: str, ref: str) -> str | None:
         try:
             item = object_dict(
@@ -156,6 +172,7 @@ class GitHub:
             and "; should-fix" not in str(review.get("description")),
             "review_state": review.get("state") if own_review else None,
             "review_description": review.get("description") if own_review else None,
+            "review_url": review.get("target_url") if own_review else None,
             "machine_approved": "APPROVED" in machine_states,
             "machine_dismissed": "DISMISSED" in machine_states,
             "owned": owned,

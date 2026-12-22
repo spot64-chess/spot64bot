@@ -22,6 +22,7 @@ class Job:
     head: str
     kind: str
     attempts: int
+    before: str = ""
 
 
 def base_changed(event: str, data: dict[str, object]) -> bool:
@@ -151,6 +152,7 @@ class Queue:
         allowed: frozenset[str],
         *,
         replay: bool = False,
+        app_sync: bool = False,
     ) -> bool:
         repo = str(object_dict(data.get("repository", {})).get("full_name", ""))
         tasks = route(event, data) if repo in allowed else []
@@ -183,6 +185,17 @@ class Queue:
                         "AND head=? AND state IN ('queued','running','restart')",
                         (repo, number, data.get("before")),
                     )
+                    if app_sync:
+                        db.execute(
+                            "INSERT INTO jobs(repo,number,head,kind,detail) "
+                            "VALUES(?,?,?,'app_sync',?)",
+                            (repo, number, head, str(data.get("before") or "")),
+                        )
+                        continue
+                    if data.get("before") != head:
+                        # A human may return to a SHA we have already reviewed.
+                        # Its new push still needs an independent review.
+                        self._restart_review(db, repo, number, head)
                 if kind == "cancel":
                     db.execute(
                         "UPDATE jobs SET state='cancelled' WHERE repo=? AND number=? "
@@ -239,6 +252,43 @@ class Queue:
                 )
         return True
 
+    @staticmethod
+    def _restart_review(db: sqlite3.Connection, repo: str, number: int, head: str) -> None:
+        restarted = db.execute(
+            "UPDATE jobs SET state='queued',due=0,detail='' "
+            "WHERE repo=? AND number=? AND head=? AND kind='review' "
+            "AND state IN ('done','error','cancelled') RETURNING id",
+            (repo, number, head),
+        ).fetchone()
+        if restarted is not None:
+            db.execute("DELETE FROM rate_limits WHERE job_id=?", (restarted[0],))
+        Queue._insert_review(db, repo, number, head)
+
+    @staticmethod
+    def _insert_review(db: sqlite3.Connection, repo: str, number: int, head: str) -> None:
+        db.execute(
+            "INSERT OR IGNORE INTO jobs(repo,number,head,kind) VALUES(?,?,?,'review')",
+            (repo, number, head),
+        )
+
+    def restart_review(self, repo: str, number: int, head: str) -> None:
+        with self.connect() as db:
+            self._restart_review(db, repo, number, head)
+
+    def ensure_review(self, repo: str, number: int, head: str) -> None:
+        """Schedule one review of a bot-written head without reopening failed reviews."""
+        with self.connect() as db:
+            self._insert_review(db, repo, number, head)
+
+    def landing_candidates(self, repo: str, candidates: list[tuple[int, str]]) -> None:
+        with self.connect() as db:
+            db.executemany(
+                "INSERT INTO jobs(repo,number,head,kind) SELECT ?,?,?,'landing' WHERE NOT EXISTS "
+                "(SELECT 1 FROM jobs WHERE repo=? AND number=? AND head=? AND kind='landing' "
+                "AND state='queued')",
+                ((repo, number, head, repo, number, head) for number, head in candidates),
+            )
+
     def supersede(self, repo: str, number: int, current: str) -> None:
         with self.connect() as db:
             db.execute(
@@ -258,11 +308,12 @@ class Queue:
             return int(row[0])
 
     def review_pending(self, job: Job) -> bool:
-        """Another review of this head is queued, running or restarting."""
+        """Another review or an unclassified App push is pending for this head."""
         with self.connect() as db:
             return (
                 db.execute(
-                    "SELECT 1 FROM jobs WHERE repo=? AND number=? AND head=? AND kind='review' "
+                    "SELECT 1 FROM jobs WHERE repo=? AND number=? AND head=? "
+                    "AND kind IN ('review','app_sync') "
                     "AND (state IN ('queued','restart') OR (state='running' AND id<>?))",
                     (job.repo, job.number, job.head, job.id),
                 ).fetchone()
@@ -297,7 +348,13 @@ class Queue:
                 "UPDATE jobs SET state='running', attempts=attempts+1 WHERE id=?", (row["id"],)
             )
             return Job(
-                row["id"], row["repo"], row["number"], row["head"], row["kind"], row["attempts"] + 1
+                row["id"],
+                row["repo"],
+                row["number"],
+                row["head"],
+                row["kind"],
+                row["attempts"] + 1,
+                row["detail"] if row["kind"] == "app_sync" else "",
             )
 
     def cancelled(self, job: Job) -> bool:
@@ -355,6 +412,14 @@ class Queue:
                     dict(row)
                     for row in db.execute("SELECT state,count(*) AS count FROM jobs GROUP BY state")
                 ],
+                "pending_rebases": {
+                    row["kind"]: row["count"]
+                    for row in db.execute(
+                        "SELECT kind,count(*) AS count FROM jobs "
+                        "WHERE kind IN ('app_sync','landing') "
+                        "AND state IN ('queued','running','restart') GROUP BY kind"
+                    )
+                },
                 "last_runs": [
                     dict(row) for row in db.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 20")
                 ],

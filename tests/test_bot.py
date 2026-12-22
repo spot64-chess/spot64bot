@@ -22,6 +22,7 @@ import pytest
 
 from bot import review
 from bot.approvals import DEPENDENCIES, TEAM, approval_reasons, file_reasons, manifest_patch_only
+from bot.changelog import RebaseGit
 from bot.config import Config, scrubbed_env, secret
 from bot.github import GitHub
 from bot.isolation import (
@@ -3067,3 +3068,667 @@ def test_internal_excerpt_shares_allowance_between_trimmed_files(tmp_path: Path)
     for file in ("alpha", "beta", "gamma"):
         assert f"{file}.py | " in diff.prompt
         assert sum(line.startswith(f"+{file} line ") for line in diff.prompt.splitlines()) > 50
+
+
+INITIAL_NOTES = (
+    "# Changes\n\n## [Unreleased]\n\n### Added\n\n- Earlier  \n\n"
+    "## [1.2.2] - 2026-01-01\n\n- History\n"
+)
+HEAD_BRANCH = "refs/heads/feat/1-test"
+PR_BULLET = "- " + "long PR bullet " * 90 + "\n"
+
+
+def rebase_git(path: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(path), *args],
+        env=scrubbed_env(path),
+        capture_output=True,
+        check=True,
+        text=True,
+    ).stdout.strip()
+
+
+class RebaseGitHub(FakeGitHub):
+    """GitHub boundary double backed by actual refs and trees on disk."""
+
+    def __init__(self, cfg: Config, origin: Path, old_head: str, reviewed_base: str) -> None:
+        super().__init__(cfg, raw(old_head))
+        self.origin, self.old_head = origin, old_head
+        self.reported_base = reviewed_base
+        self.procedure = BASE
+        self.conflicted = True
+        self.mergeability: str | None = None
+        self.stacked = False
+        self.statuses: dict[str, dict[str, object]] = {}
+        self.gate_heads: set[str] = set()
+        self.previous_merge = False
+        self.on_comment = lambda: None
+
+    def pull(self, repo: str, number: int) -> dict[str, object]:
+        if number == 2 and self.previous_merge:
+            return {**raw(OLD), "number": 2, "state": "closed", "merged": True}
+        head = rebase_git(self.origin, "rev-parse", HEAD_BRANCH)
+        return {
+            **self.pr,
+            "head": {**self.pr["head"], "sha": head},
+            # A PR's API snapshot can stay here while refs/heads/main moves.
+            "base": {"ref": "main", "sha": self.reported_base, "repo": {"default_branch": "main"}},
+            "mergeable_state": self.mergeability
+            or (
+                "dirty"
+                if head == self.old_head and self.conflicted
+                else "clean"
+                if head in self.gate_heads
+                else "blocked"
+            ),
+        }
+
+    def get(self, repo: str, suffix: str) -> object:
+        if (repo, suffix) == (ORG, "commits/main"):
+            return {"sha": self.procedure}
+        if (repo, suffix) == (REPO, "git/ref/heads/main"):
+            ref = "refs/heads/main"
+            return {
+                "ref": ref,
+                "object": {"type": "commit", "sha": rebase_git(self.origin, "rev-parse", ref)},
+            }
+        assert (repo, suffix) == (REPO, "pulls?state=open&base=feat%2F1-test&per_page=1")
+        return [{"number": 3}] if self.stacked else []
+
+    def pages(self, repo: str, suffix: str, key: str = "") -> list[dict[str, object]]:
+        assert suffix == "pulls?state=open&base=main"
+        return [self.pull(repo, 1)]
+
+    def observations(self, pr: Pull, data: dict[str, object]) -> dict[str, object]:
+        state = self.statuses.get(pr.head, {})
+        return {
+            **self.obs,
+            "gate": pr.head in self.gate_heads,
+            "review": state.get("state") == "success",
+            "review_state": state.get("state"),
+            "review_description": state.get("description"),
+            "review_url": state.get("target_url"),
+        }
+
+    def comment(self, pr: Pull, body: str) -> str:
+        self.on_comment()
+        return super().comment(pr, body)
+
+    def status(self, pr: Pull, state: str, description: str, target_url: str) -> None:
+        self.statuses[pr.head] = dict(state=state, description=description, target_url=target_url)
+        super().status(pr, state, description, target_url)
+
+    def auto_merge(self, pr: Pull, enable: bool) -> None:
+        assert not enable, "never arm auto-merge for a carried review"
+        self.pr["auto_merge"] = None
+        self.writes.append(("disable", pr.head))
+
+    def mergeable_now(self, pr: Pull) -> bool:
+        item = self.pull(pr.repo, pr.number)
+        return item["mergeable_state"] == "clean" and item["head"]["sha"] == pr.head
+
+
+def changelog_fixture(
+    tmp_path: Path, *, variant: str = "add", auto: bool = False
+) -> tuple[Path, Path, RebaseGitHub, FakeClient, str, str, str]:
+    work = tmp_path / "work"
+    work.mkdir()
+    rebase_git(work, "init", "-b", "main", "--template=")
+    rebase_git(work, "config", "user.name", "Fixture")
+    rebase_git(work, "config", "user.email", "fixture@example.invalid")
+    log = work / "CHANGELOG.md"
+    notes = INITIAL_NOTES
+    fixed = "### Fixed\n\n- Keep unreleased\n\n"
+    if variant == "partial_release":
+        notes = notes.replace("## [1.2.2]", fixed + "## [1.2.2]")
+    log.write_text(notes)
+    code = work / "code"
+    code.write_text("base\n")
+    rebase_git(work, "add", ".")
+    rebase_git(work, "commit", "-s", "-m", "initial")
+    ancestor = rebase_git(work, "rev-parse", "HEAD")
+    rebase_git(work, "checkout", "-b", HEAD_BRANCH.removeprefix("refs/heads/"))
+    if variant == "symlink":
+        log.unlink()
+        log.symlink_to("code")
+    else:
+        line = PR_BULLET if variant == "edit" else PR_BULLET + "- Earlier  \n"
+        log.write_text(notes.replace("- Earlier  \n", line))
+    code.write_text("PR\n")
+    if variant == "attributes":
+        (work / ".gitattributes").write_text("CHANGELOG.md filter=hostile merge=hostile\n")
+    rebase_git(work, "add", ".")
+    message = "!" * (64 * 1024) if variant == "long_message" else "Preserve this message."
+    rebase_git(work, "commit", "-s", "-m", "PR one", "-m", message)
+    if variant == "several":
+        log.write_text(log.read_text().replace("- Earlier  \n", "- Later PR bullet\n- Earlier  \n"))
+        rebase_git(work, "mv", "code", "moved-code")
+        rebase_git(
+            work, "commit", "-as", "-m", "PR two", "--author", "Second <second@example.invalid>"
+        )
+    elif variant == "merge":
+        rebase_git(work, "checkout", "-b", "side", ancestor)
+        (work / "side").write_text("side\n")
+        rebase_git(work, "add", "side")
+        rebase_git(work, "commit", "-s", "-m", "side")
+        rebase_git(work, "checkout", HEAD_BRANCH.removeprefix("refs/heads/"))
+        rebase_git(work, "merge", "--no-ff", "--signoff", "-m", "merge side", "side")
+    old_head = rebase_git(work, "rev-parse", "HEAD")
+    rebase_git(work, "checkout", "main")
+    notes = notes.replace("- Earlier  \n", "- Base bullet\n- Earlier  \n")
+    if variant in ("release", "partial_release"):
+        kept = fixed if variant == "partial_release" else ""
+        notes = notes.replace(kept, "") if kept else notes
+        notes = notes.replace(
+            "## [Unreleased]\n", f"## [Unreleased]\n\n{kept}## [1.2.3] - 2026-02-01\n"
+        )
+    if variant == "duplicate":
+        notes = notes.replace("- Base bullet\n", PR_BULLET + "- Base bullet\n")
+    log.write_text(notes)
+    if variant == "other_conflict":
+        code.write_text("different base change\n")
+    rebase_git(work, "commit", "-as", "-m", "base movement")
+    new_base = rebase_git(work, "rev-parse", "HEAD")
+    origin = tmp_path / "origin" / (REPO + ".git")
+    origin.parent.mkdir(parents=True)
+    rebase_git(work, "clone", "--bare", str(work), str(origin))
+    cfg = config(tmp_path)
+    github = RebaseGitHub(cfg, origin, old_head, ancestor)
+    client = FakeClient(github, cfg, old_head)
+    client.call(
+        "status",
+        REPO,
+        1,
+        old_head,
+        state="success",
+        description=f"pass (procedure {BASE[:7]}); pr=1; author=example; reviewer=another",
+        url="https://fake.invalid/original-review",
+        review_base=ancestor,
+        procedure=BASE,
+    )
+    if auto:
+        github.pr["auto_merge"] = {"enabled": True}
+    github.writes.clear()
+    return work, origin, github, client, ancestor, old_head, new_base
+
+
+@pytest.mark.parametrize(
+    ("variant", "auto"),
+    [
+        ("add", False),
+        ("add", True),
+        ("several", False),
+        ("release", False),
+        ("partial_release", False),
+    ],
+)
+def test_changelog_rebase_keeps_base_bytes_and_replays_every_commit(
+    tmp_path: Path, variant: str, auto: bool
+) -> None:
+    _, origin, github, client, ancestor, head, base = changelog_fixture(
+        tmp_path, variant=variant, auto=auto
+    )
+    result = client.call("rebase", REPO, 1, head, base=base)
+    assert result["outcome"] == "success", result
+    new = rebase_git(origin, "rev-parse", HEAD_BRANCH)
+    assert new == result["head"] and new != head
+    old_notes = subprocess.check_output(["git", "-C", str(origin), "show", f"{base}:CHANGELOG.md"])
+    new_notes = subprocess.check_output(["git", "-C", str(origin), "show", f"{new}:CHANGELOG.md"])
+    pr_lines = PR_BULLET.encode()
+    if variant == "several":
+        pr_lines += b"- Later PR bullet\n"
+    if variant in ("release", "partial_release"):
+        after = b"### Fixed" if variant == "partial_release" else b"## [1.2.3]"
+        expected = old_notes.replace(after, b"### Added\n\n" + pr_lines + b"\n" + after, 1)
+    else:
+        expected = old_notes.replace(b"- Earlier  \n\n", b"- Earlier  \n" + pr_lines + b"\n")
+    assert new_notes == expected
+    old_range = rebase_git(origin, "rev-list", "--reverse", f"{ancestor}..{head}").splitlines()
+    new_range = rebase_git(origin, "rev-list", "--reverse", f"{base}..{new}").splitlines()
+    for old, replayed in zip(old_range, new_range, strict=True):
+        assert rebase_git(origin, "show", "-s", "--format=%an <%ae>%n%B", old) == rebase_git(
+            origin, "show", "-s", "--format=%an <%ae>%n%B", replayed
+        )
+        assert rebase_git(
+            origin, "diff", "--binary", f"{old}^", old, "--", ":(exclude)CHANGELOG.md"
+        ) == rebase_git(
+            origin, "diff", "--binary", f"{replayed}^", replayed, "--", ":(exclude)CHANGELOG.md"
+        )
+    assert rebase_git(origin, "rev-parse", "main") == base
+    assert github.statuses[new]["description"] == f"Rebase of reviewed {head[:7]}"
+    assert github.statuses[new]["state"] == "success"
+    if auto:
+        assert github.writes[0] == ("disable", head)
+    assert ("rebase_push", new, "success") in {
+        (row["operation"], row["head"], row["outcome"]) for row in client.proxy.audit.tail()
+    }
+
+
+@pytest.mark.parametrize(
+    "variant", ["edit", "duplicate", "attributes", "symlink", "merge", "long_message"]
+)
+def test_changelog_rebase_rejects_unproven_histories(tmp_path: Path, variant: str) -> None:
+    _, origin, github, client, _, head, base = changelog_fixture(tmp_path, variant=variant)
+    result = client.call("rebase", REPO, 1, head, base=base)
+    assert result["outcome"] == "refused"
+    if variant == "long_message":
+        assert "size limit" in result["reason"]
+    assert rebase_git(origin, "rev-parse", HEAD_BRANCH) == head
+    assert not github.writes
+
+
+@pytest.mark.parametrize("guard", ["fork", "author", "unbound", "procedure", "verdict", "stacked"])
+def test_changelog_rebase_rechecks_landing_and_review_guards(tmp_path: Path, guard: str) -> None:
+    _, origin, github, client, _, head, base = changelog_fixture(tmp_path)
+    if guard == "fork":
+        github.pr = raw(head, fork=True)
+    elif guard == "author":
+        github.pr["user"] = {"login": "Untrusted"}
+    elif guard == "unbound":
+        client.proxy.config = replace(github.config, bound=frozenset())
+        with pytest.raises(PermissionError, match="not yet bound"):
+            client.call("rebase", REPO, 1, head, base=base)
+        return
+    elif guard == "procedure":
+        github.procedure = OLD
+    elif guard == "stacked":
+        github.stacked = True
+    else:
+        github.statuses[head]["target_url"] = "https://fake.invalid/another-review"
+    result = client.call("rebase", REPO, 1, head, base=base)
+    assert result["outcome"] == "refused"
+    assert rebase_git(origin, "rev-parse", HEAD_BRANCH) == head
+    assert not github.writes
+
+
+@pytest.mark.parametrize("ref", ["refs/heads/main", HEAD_BRANCH])
+def test_changelog_rebase_refuses_head_or_base_that_moves_before_push(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ref: str
+) -> None:
+    _, origin, github, client, ancestor, head, base = changelog_fixture(tmp_path)
+    remotes = RebaseGit.remotes
+
+    def move(git: RebaseGit, expected: str) -> bool:
+        rebase_git(origin, "update-ref", ref, ancestor)
+        return remotes(git, expected)
+
+    monkeypatch.setattr(RebaseGit, "remotes", move)
+    result = client.call("rebase", REPO, 1, head, base=base)
+    assert result["outcome"] == "refused" and "moved before" in result["reason"]
+    assert rebase_git(origin, "rev-parse", HEAD_BRANCH) == (
+        ancestor if ref == HEAD_BRANCH else head
+    )
+    assert not github.writes
+
+
+def test_changelog_rebase_head_lease_rejects_move_after_remote_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, origin, github, client, ancestor, head, base = changelog_fixture(tmp_path)
+    push = RebaseGit.push
+
+    def move(git: RebaseGit, candidate: str, authorization: str) -> None:
+        rebase_git(origin, "update-ref", HEAD_BRANCH, ancestor)
+        push(git, candidate, authorization)
+
+    monkeypatch.setattr(RebaseGit, "push", move)
+    assert client.call("rebase", REPO, 1, head, base=base)["outcome"] != "success"
+    assert rebase_git(origin, "rev-parse", HEAD_BRANCH) == ancestor
+    assert not github.writes
+
+
+def test_changelog_rebase_base_move_before_status_requires_review(tmp_path: Path) -> None:
+    _, origin, github, client, ancestor, head, base = changelog_fixture(tmp_path)
+    github.on_comment = lambda: rebase_git(origin, "update-ref", "refs/heads/main", ancestor)
+    result = client.call("rebase", REPO, 1, head, base=base)
+    assert result["outcome"] == "review"
+    new = rebase_git(origin, "rev-parse", HEAD_BRANCH)
+    assert new == result["head"] and new != head
+    assert new not in github.statuses
+    assert client.call("rebased", REPO, 1, new, before=head) is False
+
+
+def test_changelog_rebase_does_not_load_inherited_hooks_or_templates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, _, client, _, head, base = changelog_fixture(tmp_path)
+    hooks = tmp_path / "template" / "hooks"
+    hooks.mkdir(parents=True)
+    executed = tmp_path / "executed"
+    hook = hooks / "pre-push"
+    hook.write_text(f"#!/bin/sh\ntouch {executed}\n")
+    hook.chmod(0o700)
+    monkeypatch.setenv("GIT_TEMPLATE_DIR", str(hooks.parent))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.hooksPath")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(hooks))
+    assert client.call("rebase", REPO, 1, head, base=base)["outcome"] == "success"
+    assert not executed.exists()
+
+
+def test_changelog_rebase_attempt_limit_survives_proxy_restart(tmp_path: Path) -> None:
+    _, origin, github, client, _, head, base = changelog_fixture(tmp_path)
+    first = client.call("rebase", REPO, 1, head, base=base)
+    assert first["outcome"] == "success"
+    rebase_git(origin, "update-ref", HEAD_BRANCH, head)
+    client.proxy = Proxy(github.config, github, Audit(client.proxy.audit.path))
+    result = client.call("rebase", REPO, 1, head, base=base)
+    assert result["outcome"] == "refused" and "attempt already used" in result["reason"]
+    assert rebase_git(origin, "rev-parse", HEAD_BRANCH) == head
+
+
+def test_changelog_rebase_webhook_only_skips_the_audited_bot_push(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work, origin, github, client, _, head, base = changelog_fixture(tmp_path)
+    queue = Queue(tmp_path / "queue")
+    worker = Worker(github.config, queue, client)
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), webhook_handler(queue, github.config, "fake-key", client)
+    )
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+
+        def send(delivery: str, after: str, before: str, sender: str) -> None:
+            payload = json.dumps(
+                event(after, "synchronize", before=before, sender={"login": sender})
+            ).encode()
+            request = Request(
+                f"http://127.0.0.1:{server.server_port}/webhook/github",
+                data=payload,
+                headers={
+                    "X-GitHub-Delivery": delivery,
+                    "X-GitHub-Event": "pull_request",
+                    "X-Hub-Signature-256": "sha256="
+                    + hmac.new(b"fake-key", payload, hashlib.sha256).hexdigest(),
+                },
+            )
+            with urlopen(request, timeout=2) as response:
+                assert response.status == 202
+
+        def early_delivery() -> None:
+            new_head = rebase_git(origin, "rev-parse", HEAD_BRANCH)
+            assert new_head not in github.statuses
+            send("own", new_head, head, github.config.app_login)
+
+        github.on_comment = early_delivery
+        result = client.call("rebase", REPO, 1, head, base=base)
+        assert result["outcome"] == "success"
+        new = result["head"]
+        own = queue.claim()
+        assert own is not None and own.head == new
+
+        def unavailable(operation: str, *args: object, **kwargs: object) -> object:
+            assert operation == "rebased"
+            raise TimeoutError("one proxy transport error")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "call", unavailable)
+            worker.run_job(own)
+        assert queue.claim() is None
+        with queue.connect() as db:
+            db.execute("UPDATE jobs SET due=0")
+        retried = queue.claim()
+        assert retried is not None and retried.id == own.id
+        worker.run_job(retried)
+        assert queue.claim() is None
+        assert not queue.status()["failures"]
+
+        send("human", new, base, "Mathews-Tom")
+        normal = queue.claim()
+        assert normal is not None and (normal.kind, normal.head) == ("review", new)
+        queue.finish(normal, "done")
+
+        rebase_git(work, "commit", "--allow-empty", "-s", "-m", "unrelated bot push")
+        different = rebase_git(work, "rev-parse", "HEAD")
+        rebase_git(work, "push", str(origin), f"+{different}:{HEAD_BRANCH}")
+        send("other-bot", different, new, github.config.app_login)
+        unchecked = queue.claim()
+        assert unchecked is not None
+        worker.run_job(unchecked)
+        other = queue.claim()
+        assert other is not None and (other.kind, other.head) == ("review", different)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_changelog_rebase_follows_a_merge_and_waits_for_new_head_gate(tmp_path: Path) -> None:
+    _, origin, github, client, _, head, base = changelog_fixture(tmp_path)
+    github.previous_merge = True
+    github.gate_heads.add(head)
+    queue = Queue(tmp_path / "queue")
+    worker = Worker(github.config, queue, client)
+    first_landed = event(OLD, "closed")
+    first_landed["pull_request"]["number"] = 2
+    queue.ingest("merged-first", "pull_request", first_landed, github.config.repositories)
+    first = queue.claim()
+    assert first is not None
+    worker.run_job(first)
+    second = queue.claim()
+    assert second is not None and (second.number, second.head, second.kind) == (1, head, "landing")
+    worker.run_job(second)
+    new = rebase_git(origin, "rev-parse", HEAD_BRANCH)
+    assert new != head
+    policy = queue.claim()
+    assert policy is not None and policy.head == new
+    worker.run_job(policy)
+    assert not any(op.endswith("/merge") for op, _ in github.writes)
+    github.gate_heads.add(new)
+    queue.ingest(
+        "new-gate",
+        "check_run",
+        {
+            "repository": {"full_name": REPO},
+            "action": "completed",
+            "check_run": {"pull_requests": [{"number": 1, "head": {"sha": new}}]},
+        },
+        github.config.repositories,
+    )
+    gated = queue.claim()
+    assert gated is not None
+    worker.run_job(gated)
+    assert github.writes[-1] == (
+        f"/repos/{REPO}/pulls/1/merge",
+        {"merge_method": "squash", "sha": new},
+    )
+    assert rebase_git(origin, "rev-parse", "main") == base
+
+
+@pytest.mark.parametrize("changed", ["base", "procedure"])
+def test_carried_changelog_review_cannot_land_after_its_scope_changes(
+    tmp_path: Path, changed: str
+) -> None:
+    _, origin, github, client, ancestor, head, base = changelog_fixture(tmp_path)
+    result = client.call("rebase", REPO, 1, head, base=base)
+    assert result["outcome"] == "success"
+    new = result["head"]
+    github.gate_heads.add(new)
+    if changed == "base":
+        rebase_git(origin, "update-ref", "refs/heads/main", ancestor)
+    else:
+        github.procedure = OLD
+    assert client.call("rebased", REPO, 1, new, before=head) == "stale"
+    # Both the proxy's direct landing RPC and the scheduled policy job must
+    # refuse the stale verdict, even though Gate is now green for this head.
+    client.call("enable", REPO, 1, new)
+    queue = Queue(tmp_path / "queue")
+    queue.landing_candidates(REPO, [(1, new)])
+    pending = queue.claim()
+    assert pending is not None
+    worker = Worker(github.config, queue, client)
+    worker.run_job(pending)
+    assert not any(op.endswith("/merge") for op, _ in github.writes)
+    assert github.statuses[new]["state"] == "pending"
+    review_job = queue.claim()
+    assert review_job is not None and (review_job.head, review_job.kind) == (new, "review")
+    # If the review failed without replacing the status, another policy
+    # event must not start the model again for the same rebased head.
+    queue.finish(review_job, "error")
+    queue.landing_candidates(REPO, [(1, new)])
+    retry = queue.claim()
+    assert retry is not None
+    worker.run_job(retry)
+    assert queue.claim() is None
+
+
+@pytest.mark.parametrize("failure", ["other_conflict", "procedure", "git_timeout", "api_error"])
+def test_landing_refusal_never_queues_another_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    variant = "other_conflict" if failure == "other_conflict" else "add"
+    _, origin, github, client, _, head, _ = changelog_fixture(tmp_path, variant=variant)
+    if failure == "procedure":
+        github.procedure = OLD
+    elif failure == "git_timeout":
+
+        def timeout(*args: object) -> str:
+            raise subprocess.TimeoutExpired("git", 50)
+
+        monkeypatch.setattr(RebaseGit, "build", timeout)
+    elif failure == "api_error":
+
+        def unavailable(pr: Pull) -> bool:
+            raise HTTPError("https://fake.invalid/pulls", 503, "unavailable", {}, None)
+
+        monkeypatch.setattr(github, "has_stacked_children", unavailable)
+    queue = Queue(tmp_path / "queue")
+    queue.landing_candidates(REPO, [(1, head)])
+    job = queue.claim()
+    assert job is not None
+    Worker(github.config, queue, client).run_job(job)
+    assert queue.claim() is None
+    assert not queue.status()["failures"]
+    assert not github.writes
+    assert rebase_git(origin, "rev-parse", HEAD_BRANCH) == head
+
+
+def test_landing_does_not_rearm_or_merge_a_held_pull_request(tmp_path: Path) -> None:
+    _, origin, github, client, _, head, _ = changelog_fixture(tmp_path)
+    github.conflicted = False
+    github.previous_merge = True
+    github.gate_heads.add(head)
+    queue = Queue(tmp_path / "queue")
+    worker = Worker(github.config, queue, client)
+    merged = event(OLD, "closed")
+    merged["pull_request"]["number"] = 2
+    queue.ingest("merged", "pull_request", merged, github.config.repositories)
+    first = queue.claim()
+    assert first is not None
+    worker.run_job(first)
+    held = queue.claim()
+    assert held is not None and held.head == head
+    worker.run_job(held)
+    assert queue.claim() is None and not queue.status()["failures"]
+    assert not github.writes
+    assert rebase_git(origin, "rev-parse", HEAD_BRANCH) == head
+
+
+def test_returning_to_a_head_restores_its_review_retry_budget(tmp_path: Path) -> None:
+    queue = Queue(tmp_path / "queue")
+    repositories = frozenset({REPO})
+    queue.ingest("open", "pull_request", event(HEAD), repositories)
+    first = queue.claim()
+    assert first is not None
+    for _ in range(5):
+        queue.rate_limited(first)
+    queue.finish(first, "error")
+    queue.ingest("return", "pull_request", event(HEAD, "synchronize", before=OLD), repositories)
+    restarted = queue.claim()
+    assert restarted is not None and restarted.id == first.id
+    assert queue.rate_limited(restarted) == 1
+
+
+def test_app_push_gets_a_review_after_lookup_retries_run_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = config(tmp_path)
+    github = FakeGitHub(cfg, raw())
+    client = FakeClient(github, cfg, HEAD)
+    queue = Queue(tmp_path / "queue")
+    worker = Worker(cfg, queue, client)
+
+    def transport_failure(operation: str, *args: object, **kwargs: object) -> object:
+        assert operation == "rebased" and kwargs["before"] == OLD
+        raise TimeoutError("unavailable")
+
+    monkeypatch.setattr(client, "call", transport_failure)
+    queue.ingest(
+        "app",
+        "pull_request",
+        event(HEAD, "synchronize", before=OLD),
+        cfg.repositories,
+        app_sync=True,
+    )
+    for attempt in range(1, 6):
+        job = queue.claim()
+        assert job is not None and (job.kind, job.attempts) == ("app_sync", attempt)
+        worker.run_job(job)
+        if attempt < 5:
+            assert queue.claim() is None
+            with queue.connect() as db:
+                db.execute("UPDATE jobs SET due=0")
+    fallback = queue.claim()
+    assert fallback is not None and (fallback.kind, fallback.head) == ("review", HEAD)
+    assert not queue.status()["failures"]
+
+
+@pytest.mark.parametrize("eventually_known", [False, True])
+def test_landing_retries_unknown_mergeability_then_stops(
+    tmp_path: Path, eventually_known: bool
+) -> None:
+    _, origin, github, client, _, head, _ = changelog_fixture(tmp_path)
+    github.mergeability = "unknown"
+    queue = Queue(tmp_path / "queue")
+    worker = Worker(github.config, queue, client)
+    queue.landing_candidates(REPO, [(1, head)])
+    for attempt in range(1, 4):
+        job = queue.claim()
+        assert job is not None and (job.kind, job.attempts) == ("landing", attempt)
+        worker.run_job(job)
+        assert queue.claim() is None
+        assert not github.writes
+        with queue.connect() as db:
+            db.execute("UPDATE jobs SET due=0")
+    if eventually_known:
+        github.mergeability = None
+    last = queue.claim()
+    assert last is not None and last.attempts == 4
+    worker.run_job(last)
+    if eventually_known:
+        assert rebase_git(origin, "rev-parse", HEAD_BRANCH) != head
+    else:
+        assert queue.claim() is None
+        assert rebase_git(origin, "rev-parse", HEAD_BRANCH) == head
+
+
+def test_rebase_refusal_skips_only_a_matching_content_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work, origin, _, client, _, head, base = changelog_fixture(tmp_path, variant="other_conflict")
+    git_run = RebaseGit.run
+    fetches = 0
+
+    def tracked(git: RebaseGit, *args: str, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        nonlocal fetches
+        if args[0] == "fetch":
+            fetches += 1
+            if fetches == 1:
+                raise subprocess.TimeoutExpired("git fetch", 50)
+        return git_run(git, *args, **kwargs)
+
+    monkeypatch.setattr(RebaseGit, "run", tracked)
+    assert "TimeoutExpired" in client.call("rebase", REPO, 1, head, base=base)["reason"]
+    first = client.call("rebase", REPO, 1, head, base=base)
+    assert first["outcome"] == "refused" and "file touched" in first["reason"]
+    assert client.call("rebase", REPO, 1, head, base=base) == first
+    assert fetches == 2
+    rebase_git(
+        work, "commit", "--allow-empty", "-s", "-m", "move base without changing the conflict"
+    )
+    rebase_git(work, "push", str(origin), "main")
+    moved_base = rebase_git(origin, "rev-parse", "main")
+    assert client.call("rebase", REPO, 1, head, base=moved_base)["outcome"] == "refused"
+    assert fetches == 3

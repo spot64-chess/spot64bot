@@ -18,7 +18,7 @@ from .approvals import approval_reasons
 from .config import Config
 from .isolation import review_identity
 from .policy import Pull, decide, object_dict, objects
-from .proxy import Client
+from .proxy import SHA, Client
 from .queue import Job, Queue, base_changed
 from .review import (
     PROMPTS,
@@ -52,6 +52,10 @@ class PublishedReviewError(Exception):
     """A review status was recorded; a subsequent operation failed."""
 
 
+class LandingNotReady(Exception):
+    """GitHub is still computing whether this PR conflicts."""
+
+
 class Worker:
     def __init__(self, config: Config, queue: Queue, client: Client) -> None:
         self.config, self.queue, self.client = config, queue, client
@@ -69,26 +73,41 @@ class Worker:
 
     def policy(self, job: Job, *, request_owners: bool = False) -> None:
         bound = job.repo in self.config.bound
+        narrow = job.kind in ("landing", "app_sync")
         if not bound and not request_owners:
             self.queue.decision(job, ("bot status not yet bound",))
             return
-        current = self.pull(job)
+        raw = object_dict(self.call(job, "pull"))
+        current = Pull.from_api(job.repo, raw)
         if current.head != job.head:
             self.queue.decision(job, ("head changed",))
             return
         if current.outside or not current.open or current.draft:
             self.queue.decision(job, ("outside, closed or draft",))
-            if bound and current.auto_merge:
+            if (
+                not narrow
+                and bound
+                and raw.get("merged") is True
+                and not current.open
+                and current.base == "main"
+            ):
+                candidates = self.call(job, "landing_candidates")
+                if not isinstance(candidates, list):
+                    raise ReviewError("invalid landing candidates")
+                self.queue.landing_candidates(
+                    job.repo, [(int(number), str(head)) for number, head in candidates]
+                )
+            if not narrow and bound and current.auto_merge:
                 self.call(job, "disable")
             return
         if self.queue.review_pending(job):
             # The head's spot64/review status may come from a review on an
             # earlier base; wait for the review that is coming.
             self.queue.decision(job, ("review of this head pending",))
-            if bound and current.auto_merge:
+            if not narrow and bound and current.auto_merge:
                 self.call(job, "disable")
             return
-        obs = object_dict(self.call(job, "observations"))
+        obs = object_dict(self.call(job, "observations", defer_mergeability=job.kind == "landing"))
         raw_owners = obs["owners"]
         if not isinstance(raw_owners, list):
             raise ReviewError("invalid owner observation")
@@ -105,6 +124,36 @@ class Worker:
         )
         self.queue.decision(job, result.reasons if bound else ("bot status not yet bound",))
         if bound:
+            carried = obs.get("carried_current")
+            if carried is not None:
+                if carried is False:
+                    self.call(job, "invalidate_carry")
+                    self.queue.ensure_review(job.repo, job.number, job.head)
+                elif result.enable or current.auto_merge:
+                    self.call(job, "land_carried")
+                return
+            # A conflicted PR may have no Gate yet: GitHub cannot run a merge
+            # check on that head. Every other landing guard still applies.
+            if obs.get("rebase_base") and (
+                not result.reasons or result.reasons == ("Gate not successful",)
+            ):
+                rebase = object_dict(self.call(job, "rebase", base=obs["rebase_base"]))
+                new_head = str(rebase["head"])
+                if not SHA.fullmatch(new_head):
+                    raise ReviewError("invalid rebase head")
+                self.queue.decision(job, (str(rebase["reason"]),))
+                if rebase["outcome"] == "success":
+                    self.queue.landing_candidates(job.repo, [(job.number, new_head)])
+                    return
+                if rebase["outcome"] == "review" and new_head != job.head:
+                    self.queue.ensure_review(job.repo, job.number, new_head)
+                    return
+                if rebase["outcome"] != "refused":
+                    raise ReviewError("invalid rebase outcome")
+            if narrow:
+                if job.kind == "landing" and obs.get("rebase_pending") is True and job.attempts < 4:
+                    raise LandingNotReady
+                return
             if result.enable:
                 self.call(job, "enable")
             elif current.auto_merge:
@@ -250,6 +299,8 @@ class Worker:
                 state=state,
                 description=description,
                 url=url,
+                review_base=pr.base_sha,
+                procedure=procedure["commit"],
             )
             try:
                 self.policy(job, request_owners=True)
@@ -304,9 +355,27 @@ class Worker:
         try:
             if job.kind == "review":
                 self.review(job)
+            elif job.kind == "app_sync":
+                try:
+                    carried = self.call(job, "rebased", before=job.before)
+                    if carried == "stale":
+                        self.call(job, "invalidate_carry")
+                except OSError:
+                    if job.attempts < 5:
+                        self.queue.finish(job, "queued", job.before, 5 * 2 ** (job.attempts - 1))
+                        return
+                    carried = False
+                if carried is True:
+                    self.policy(job)
+                else:
+                    self.queue.restart_review(job.repo, job.number, job.head)
             else:
                 self.policy(job)
             self.queue.finish(job, "done")
+        except LandingNotReady:
+            self.queue.finish(
+                job, "queued", "GitHub is computing mergeability", 5 * 2 ** (job.attempts - 1)
+            )
         except Cancelled:
             self.queue.finish(job, "queued" if self.stop.is_set() else "cancelled")
         except PublishedReviewError as exc:
@@ -404,6 +473,11 @@ def webhook_handler(
                             pr = object_dict(data["pull_request"])
                             number = int(str(pr["number"]))
                             head = str(object_dict(pr["head"])["sha"])
+                            app_sync = (
+                                data.get("action") == "synchronize"
+                                and object_dict(data.get("sender") or {}).get("login")
+                                == config.app_login
+                            )
                             try:
                                 if client is None:
                                     raise RuntimeError("proxy client unavailable")
@@ -412,7 +486,9 @@ def webhook_handler(
                                 log("review_disable_unavailable", delivery=delivery, repo=repo)
                                 self.send_error(503)
                                 return
-                            accepted = queue.ingest(delivery, event, data, config.repositories)
+                            accepted = queue.ingest(
+                                delivery, event, data, config.repositories, app_sync=app_sync
+                            )
                 else:
                     accepted = queue.ingest(delivery, event, data, config.repositories)
             except (ValueError, KeyError, TypeError):
