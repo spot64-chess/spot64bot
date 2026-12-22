@@ -27,7 +27,18 @@ from .policy import Pull, decide, object_dict
 
 SHA = re.compile(r"[0-9a-f]{40}")
 WRITES = frozenset({"comment", "status", "enable", "disable", "owners", "push", "approve"})
-READS = frozenset({"pull", "observations", "procedure", "files", "commits", "issue", "audit_tail"})
+READS = frozenset(
+    {
+        "pull",
+        "observations",
+        "procedure",
+        "files",
+        "commits",
+        "issue",
+        "closing_issues",
+        "audit_tail",
+    }
+)
 
 
 def signature(secret: str, timestamp: str, nonce: str, body: bytes) -> str:
@@ -142,6 +153,8 @@ class Proxy:
             raise PermissionError("invalid number")
         if op == "issue":
             return self.github.get(repo, f"issues/{number}")
+        if op == "closing_issues":
+            return self.github.closing_issues(repo, number)
         raw = self.github.pull(repo, number)
         if op == "pull":
             return raw

@@ -456,10 +456,31 @@ def test_proxy_authentication_and_audit(tmp_path: Path) -> None:
     assert set(audit.tail()[0]) == {"id", "ts", "operation", "repo", "number", "head", "outcome"}
 
 
+def closing_issue_response(
+    *issues: tuple[str, int], has_next_page: bool = False
+) -> dict[str, object]:
+    return {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "closingIssuesReferences": {
+                        "nodes": [
+                            {"number": number, "repository": {"nameWithOwner": repo}}
+                            for repo, number in issues
+                        ],
+                        "pageInfo": {"hasNextPage": has_next_page},
+                    }
+                }
+            }
+        }
+    }
+
+
 class FakeGitHub(GitHub):
     def __init__(self, cfg: Config, pr: dict[str, object]) -> None:
         self.config = cfg
         self.pr = pr
+        self.closing_response = closing_issue_response()
         self.writes: list[tuple[str, object]] = []
         self.obs: dict[str, object] = {
             "gate": True,
@@ -486,6 +507,17 @@ class FakeGitHub(GitHub):
         return "https://fake.invalid/comment"
 
     def request(self, method: str, path: str, data: object = None, *, token: str = "") -> object:
+        if (
+            path == "/graphql"
+            and isinstance(data, dict)
+            and data["query"].lstrip().startswith("query")
+        ):
+            return self.closing_response
+        if method == "GET" and "/issues/" in path:
+            return {
+                "html_url": "https://github.com" + path.removeprefix("/repos"),
+                "body": "Acceptance: sample contains two.",
+            }
         if "/statuses/" in path:
             assert isinstance(data, dict)
             self.obs.update(review=data["state"] == "success", review_state=data["state"])
@@ -653,6 +685,7 @@ class FakeClient:
     def __init__(self, gh: FakeGitHub, cfg: Config, head: str) -> None:
         self.proxy = Proxy(cfg, gh, Audit(cfg.state / "audit"))
         self.head = head
+        self.commit_message = "test"
 
     def call(
         self, operation: str, repo: str, number: int = 0, head: str = "", **args: object
@@ -660,12 +693,7 @@ class FakeClient:
         if operation == "procedure":
             return {"commit": BASE, "text": "Review carefully."}
         if operation == "commits":
-            return [{"commit": {"message": "test"}}]
-        if operation == "issue":
-            return {
-                "html_url": f"https://github.com/{repo}/issues/{number}",
-                "body": "Acceptance: sample contains two.",
-            }
+            return [{"commit": {"message": self.commit_message}}]
         return self.proxy.execute(
             {"op": operation, "repo": repo, "number": number, "head": head, "args": args}
         )
@@ -1147,9 +1175,8 @@ def test_worker_receipt_diagnostics_and_required_criteria(
     cfg = replace(config(tmp_path), omp=str(exe))
     item = raw(head)
     item["base"] = {"ref": "main", "sha": base}
-    keyword = {"met": "Closes", "unverified": "Fixes", "unmet": "Resolves"}[outcome]
-    item["body"] = f"{keyword} #1"
     gh = FakeGitHub(cfg, item)
+    gh.closing_response = closing_issue_response((REPO, 1))
     queue = Queue(tmp_path / "queue")
     queue.ingest("delivery", "pull_request", event(head), cfg.repositories)
     job = queue.claim()
@@ -1195,6 +1222,85 @@ def test_worker_receipt_diagnostics_and_required_criteria(
         assert report["failures"]
     # Only a review with no required work turns on auto-merge.
     assert any(op == "/graphql" for op, _ in gh.writes) == (outcome == "met" and valid)
+
+
+@pytest.mark.parametrize(
+    ("body_link", "commit_link", "expected_repo", "expected_ref"),
+    [
+        ("", "test", None, None),
+        ("Closes #8", "test", REPO, "#8"),
+        ("", f"Fixes {ORG}#8", ORG, f"{ORG}#8"),
+    ],
+)
+def test_worker_uses_github_closing_links(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    body_link: str,
+    commit_link: str,
+    expected_repo: str | None,
+    expected_ref: str | None,
+) -> None:
+    base, head = local_fixture(tmp_path)
+    cfg = config(tmp_path)
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    item["body"] = f"{body_link}\n\n`Closes #2`\n\n> Fixes #3\n\n```\nResolves #4\n```"
+    gh = FakeGitHub(cfg, item)
+    client = FakeClient(gh, cfg, head)
+    client.commit_message = commit_link
+    issues = [("elsewhere/repo", 80)]
+    criteria = []
+    if expected_repo:
+        issues.append((expected_repo, 8))
+        criteria.append(
+            {
+                "index": 1,
+                "criteria": [
+                    {"criterion": "sample contains two", "outcome": "met", "evidence": ["check-1"]}
+                ],
+            }
+        )
+    gh.closing_response = closing_issue_response(*issues)
+    monkeypatch.setattr(
+        "bot.service.invoke", lambda *args, **kwargs: verdict(receipt={"linked_issues": criteria})
+    )
+    queue = Queue(tmp_path / "queue")
+    queue.ingest("delivery", "pull_request", event(head), cfg.repositories)
+    job = queue.claim()
+    assert job
+    Worker(cfg, queue, client).run_job(job)  # type: ignore[arg-type]
+
+    assert not queue.status()["failures"]
+    body = next(str(data) for op, data in gh.writes if op == "comment")
+    if expected_ref:
+        assert f"**Issue {expected_ref}:** 1 of 1 acceptance criteria met" in body
+    else:
+        assert "**Issue " not in body
+
+
+@pytest.mark.parametrize("problem", ["graphql errors", "more pages"])
+def test_worker_fails_on_incomplete_closing_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    base, head = local_fixture(tmp_path)
+    cfg = config(tmp_path)
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    gh = FakeGitHub(cfg, item)
+    gh.closing_response = closing_issue_response(has_next_page=problem == "more pages")
+    if problem == "graphql errors":
+        gh.closing_response["errors"] = [{"message": "Resource not accessible by integration"}]
+    monkeypatch.setattr("bot.service.invoke", lambda *args, **kwargs: verdict())
+    queue = Queue(tmp_path / "queue")
+    queue.ingest("delivery", "pull_request", event(head), cfg.repositories)
+    job = queue.claim()
+    assert job
+    Worker(cfg, queue, FakeClient(gh, cfg, head)).run_job(job)  # type: ignore[arg-type]
+
+    assert queue.status()["failures"]
+    assert [op for op, _ in gh.writes] == [f"/repos/{REPO}/statuses/{head}"]
+    status = gh.writes[0][1]
+    assert isinstance(status, dict) and status["state"] == "error"
 
 
 def test_receipt_controller_binds_identity_and_linked_url() -> None:

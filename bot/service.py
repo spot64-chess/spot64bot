@@ -170,13 +170,12 @@ class Worker:
         author_model = attributed_model(self.config.models, author_text)
         issues = []
         linked = set()
-        for match in re.finditer(
-            r"\b(?:closes|fixes|resolves)\s+(?:(spot64-chess/[A-Za-z0-9_.-]+))?#([1-9][0-9]*)",
-            pr.body,
-            re.I,
-        ):
-            repo = match[1] or job.repo
-            number = int(match[2])
+        owner = job.repo.partition("/")[0].casefold()
+        for issue in objects(self.call(job, "closing_issues")):
+            repo = str(object_dict(issue["repository"])["nameWithOwner"])
+            if repo.partition("/")[0].casefold() != owner:
+                continue
+            number = int(str(issue["number"]))
             url = f"https://github.com/{repo}/issues/{number}"
             if url in linked:
                 continue

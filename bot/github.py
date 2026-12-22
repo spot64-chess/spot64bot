@@ -245,12 +245,36 @@ class GitHub:
         ):
             raise ValueError("unexpected approval identity, head or state")
 
-    def graphql(self, query: str, variables: dict[str, object]) -> None:
+    def graphql(self, query: str, variables: dict[str, object]) -> dict[str, object]:
         result = object_dict(
             self.request("POST", "/graphql", {"query": query, "variables": variables})
         )
         if result.get("errors") or not result.get("data"):
-            raise ValueError("GitHub GraphQL rejected mutation")
+            raise ValueError("GitHub GraphQL rejected request")
+        return object_dict(result["data"])
+
+    def closing_issues(self, repo: str, number: int) -> list[dict[str, object]]:
+        owner, name = repo.split("/", 1)
+        data = self.graphql(
+            """
+            query ClosingIssues($owner: String!, $name: String!, $number: Int!) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) {
+                  closingIssuesReferences(first: 100) {
+                    nodes { number repository { nameWithOwner } }
+                    pageInfo { hasNextPage }
+                  }
+                }
+              }
+            }
+            """,
+            {"owner": owner, "name": name, "number": number},
+        )
+        pull = object_dict(object_dict(data["repository"])["pullRequest"])
+        connection = object_dict(pull["closingIssuesReferences"])
+        if object_dict(connection["pageInfo"])["hasNextPage"] is not False:
+            raise ValueError("GitHub closing issues pagination limit reached")
+        return objects(connection["nodes"])
 
     def comment(self, pr: Pull, body: str) -> str:
         result = object_dict(
