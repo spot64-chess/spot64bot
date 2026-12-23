@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import signal
 import stat
 from pathlib import Path
 
@@ -12,7 +14,8 @@ from .config import Config, secret
 from .outcomes import SEVERITIES, Outcomes
 from .proxy import Client, run_proxy
 from .queue import Queue
-from .review_policy import active, use
+from .replay import replay_policy
+from .review_policy import active, load, use
 from .service import serve
 
 
@@ -41,6 +44,14 @@ def main() -> int:
     commands.add_parser(
         "use-policy", help="copy a review policy into private state and make it the live one"
     ).add_argument("directory", type=Path)
+    compare = commands.add_parser(
+        "replay-policy", help="try a review policy on reviewed pull requests; posts nothing"
+    )
+    compare.add_argument("directory", type=Path)
+    compare.add_argument("pulls", nargs="+", metavar="spot64-chess/REPOSITORY#NUMBER")
+    compare.add_argument(
+        "--limit-usd", type=float, required=True, help="most that this run may spend"
+    )
     args = parser.parse_args()
     os.umask(0o077)
     if args.command in ("serve", "proxy"):
@@ -91,6 +102,27 @@ def main() -> int:
         print(f"review policy {policy.label}")
         if config.retired:
             print(f"ignored in {args.config.name}, set by the policy: {', '.join(config.retired)}")
+    elif args.command == "replay-policy":
+        if not math.isfinite(args.limit_usd) or args.limit_usd <= 0:
+            parser.error("--limit-usd must be a positive number")
+        # A closed terminal ends the paid session and still prints the report. A
+        # suspended replay would keep the reviewer account from live reviews.
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(number, signal.default_int_handler)
+        signal.signal(signal.SIGTSTP, signal.SIG_IGN)
+        client = Client(config.proxy_port, secret("SPOT64_BOT_PROXY_SECRET", args.secrets_dir))
+        try:
+            report = replay_policy(
+                config,
+                Queue(config.state / "queue.sqlite3"),
+                client.call,
+                load(args.directory, config),
+                args.pulls,
+                args.limit_usd,
+            )
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(report, end="")
     elif args.command == "outcomes":
         print(json.dumps(Outcomes(Queue(config.state / "queue.sqlite3")).report(), indent=2))
     elif args.command == "missed":

@@ -363,6 +363,17 @@ class Queue:
             )
         )
 
+    def reviews_waiting(self) -> bool:
+        """Whether any live review is queued or running."""
+        with self.connect() as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM jobs WHERE kind='review' "
+                    "AND state IN ('queued','running','restart')"
+                ).fetchone()
+                is not None
+            )
+
     def claim(self) -> Job | None:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
