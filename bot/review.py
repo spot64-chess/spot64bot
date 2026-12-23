@@ -30,6 +30,7 @@ from .isolation import (
 )
 from .policy import Pull, object_dict, objects
 from .queue import Job
+from .review_policy import ReviewPolicy
 
 PROMPTS = Path(__file__).parent / "prompts"
 OUTSIDE_DIFF_LIMIT = 400_000
@@ -173,15 +174,16 @@ class ReviewBudget:
     changed_lines: int
 
 
-def review_budget(config: Config, changed_lines: int) -> ReviewBudget:
+def review_budget(config: Config, policy: ReviewPolicy, changed_lines: int) -> ReviewBudget:
     return ReviewBudget(
         min(
             config.max_cost_ceiling_usd,
-            config.max_cost + config.max_cost_per_1k_lines_usd * changed_lines / 1000,
+            policy.max_cost_usd + policy.max_cost_per_1k_lines_usd * changed_lines / 1000,
         ),
         min(
             config.timeout_ceiling_seconds,
-            config.timeout + (config.timeout_per_1k_lines_seconds * changed_lines + 999) // 1000,
+            policy.timeout_seconds
+            + (policy.timeout_per_1k_lines_seconds * changed_lines + 999) // 1000,
         ),
         changed_lines,
     )
@@ -687,7 +689,7 @@ class Worktrees:
                 with self.locks[pr.repo]:
                     self._remove_job(mirror, job_dir, group, report)
 
-    def diff(self, pr: Pull, work: Path) -> ReviewDiff:
+    def diff(self, pr: Pull, work: Path, policy: ReviewPolicy) -> ReviewDiff:
         args = (
             "-c",
             "core.quotePath=true",
@@ -701,7 +703,7 @@ class Worktrees:
         )
         pinned = f"{pr.base_sha}...{pr.head}"
         full = self.git(work, *args, "--patch", pinned)
-        limit = OUTSIDE_DIFF_LIMIT if pr.outside else self.config.prompt_diff_chars
+        limit = OUTSIDE_DIFF_LIMIT if pr.outside else policy.prompt_diff_chars
         if pr.outside and len(full) > limit:
             raise ReviewError(f"diff too large for a read-only review: {len(full):,} characters")
         counts = diff_inventory(self.git(work, *args, "--numstat", "-z", pinned))
@@ -719,10 +721,15 @@ class Worktrees:
         )
         shortened = trim_diff(
             file_diffs(grouped_patches(full), counts, stat),
-            self.config.prompt_diff_chars,
-            self.config.prompt_file_diff_chars,
+            policy.prompt_diff_chars,
+            policy.prompt_file_diff_chars,
         )
         return ReviewDiff(shortened, len(full), lines)
+
+    def files(self, work: Path, *commits: str) -> set[str]:
+        """The names of all files in these commits."""
+        names = (self.output(work, "ls-tree", "-r", "-z", "--name-only", sha) for sha in commits)
+        return {name for output in names for name in output.decode(errors="replace").split("\0")}
 
     def fix_commit(self, work: Path, pr: Pull) -> str | None:
         if self.git(work, "rev-parse", "HEAD").strip() != pr.head:
@@ -755,11 +762,15 @@ class Worktrees:
 
 
 def review_prompt(
-    pr: Pull, procedure: dict[str, object], diff: str, context: dict[str, object]
+    pr: Pull,
+    procedure: dict[str, object],
+    policy: ReviewPolicy,
+    diff: str,
+    context: dict[str, object],
 ) -> str:
     return (
-        (PROMPTS / "review.md").read_text()
-        + "\n\n"
+        (PROMPTS / "review.md").read_text().replace("{{REVIEW_POLICY}}", policy.review)
+        + "\n"
         + json.dumps(
             {
                 "repository": pr.repo,
@@ -902,6 +913,7 @@ def comment(
     outside: bool,
     *,
     owned: bool,
+    policy: ReviewPolicy,
 ) -> str:
     def items(key: str) -> list[str]:
         entries = result[key]
@@ -979,6 +991,7 @@ def comment(
             (
                 "```text",
                 f"Spot64-Review: {procedure}",
+                f"Review-policy: {policy.label}",
                 f"Reviewed-head: {job.head}",
                 f"Verdict: {result['verdict']}",
                 f"Reviewer: Spot64Bot, {model}; author model: {author_model}; fresh session: yes",

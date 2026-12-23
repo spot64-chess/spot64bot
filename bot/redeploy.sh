@@ -4,6 +4,9 @@
 #   sudo bash bot/redeploy.sh           deploy the current spot64-chess/.github main
 #   sudo bash bot/redeploy.sh <sha>     deploy a full commit SHA that is already on main
 #   sudo bash bot/redeploy.sh --force   restart even when that commit is already deployed
+#   sudo bash bot/redeploy.sh --policy <version>
+#                                       make policy/<version> on main the live review policy;
+#                                       the deployed code stays as it is
 #   bash bot/redeploy.sh --check        report deployed vs main and service health; change nothing
 #
 # Paths and service labels follow the go-live layout in bot/README.md. Running reviews
@@ -15,6 +18,8 @@ set -euo pipefail
 ROOT=/opt/spot64bot
 CHECKOUT=$ROOT/checkout
 PY=$ROOT/runtime/bin/python
+CONFIG=/var/spot64bot/_spot64serve/bot.toml
+TEMP=""
 SERVICES=(proxy serve)
 PORTS=(8766 8765)
 
@@ -100,13 +105,19 @@ protect() {
   chmod -R go-w "$CHECKOUT" "$ROOT/runtime"
 }
 
+bot_as_serve() {
+  (cd "$CHECKOUT" && sudo -H -u _spot64serve "$PY" -m bot --config "$CONFIG" "$@")
+}
+
 # Import what launchd runs (`python -m bot`): its entry point loads the service,
-# proxy, queue, review and config modules, so a broken one fails here.
+# proxy, queue, review and config modules, so a broken one fails here. The live
+# review policy must also load, or serve would not start. Older commits have none.
 imports_ok() {
   local service
   for service in "${SERVICES[@]}"; do
     (cd "$CHECKOUT" && sudo -H -u "_spot64$service" "$PY" -c 'import bot.__main__') || return 1
   done
+  if [[ -d $CHECKOUT/policy ]]; then bot_as_serve policy || return 1; fi
 }
 
 # Each step is checked explicitly: callers test the result, which turns off set -e here.
@@ -121,9 +132,57 @@ restore() {
   switch_to "$1" "$2" || die "could not restore $1; fix $CHECKOUT before the services restart"
 }
 
+# Restart these services and check that launchd runs a new process for each.
+restart() {
+  local restarted service waited index pid seconds
+  local -a services=("$@") before=()
+  for service in "${services[@]}"; do
+    before+=("$(service_pid "$service")")
+  done
+  restarted=$(date +%s)
+  for service in "${services[@]}"; do
+    launchctl kickstart -k "system/org.spot64.bot.$service"
+  done
+  for waited in $(seq 1 30); do
+    nc -z 127.0.0.1 "${PORTS[0]}" 2>/dev/null && nc -z 127.0.0.1 "${PORTS[1]}" 2>/dev/null && break
+    sleep 1
+  done
+  for index in "${!services[@]}"; do
+    service=${services[index]}
+    pid=$(service_pid "$service")
+    seconds=$(running_seconds "$service")
+    if [[ -z $pid || $pid == "${before[index]}" || -z $seconds ]] \
+      || ((seconds > $(date +%s) - restarted + 2)); then
+      die "$service did not restart (pid ${pid:-none}, before ${before[index]:-none}, waited ${waited}s)"
+    fi
+  done
+}
+
+use_policy() {
+  local version=$1 main
+  [[ $EUID -eq 0 ]] || die "run with sudo"
+  [[ $version =~ ^[1-9][0-9]{0,5}$ ]] || die "give a policy version, such as 2"
+  [[ -d $CHECKOUT/policy ]] || die "the deployed code has no review policies; redeploy first"
+  git -C "$CHECKOUT" fetch --quiet origin main
+  main=$(git -C "$CHECKOUT" rev-parse FETCH_HEAD)
+  git -C "$CHECKOUT" cat-file -e "$main:policy/$version" 2>/dev/null \
+    || die "policy/$version is not on spot64-chess/.github main"
+  bot_as_serve policy || say "The live review policy does not load."
+  TEMP=$(mktemp -d "$ROOT/policy.XXXXXX")
+  trap 'rm -rf "$TEMP"' EXIT
+  git -C "$CHECKOUT" archive "$main" "policy/$version" | tar -x -C "$TEMP"
+  chmod -R go=rX "$TEMP"
+  # serve checks the policy against its limits and keeps its own copy.
+  bot_as_serve use-policy "$TEMP/policy/$version" \
+    || die "policy $version was refused; the live policy is unchanged"
+  say "Policy $version is chosen; serve uses it from its next start."
+  restart serve
+  say "Policy $version from $main is live; serve restarted."
+  health || die "a service check failed after the restart"
+}
+
 deploy() {
-  local target=$1 force=$2 current main deps restarted service waited index pid seconds
-  local -a before=()
+  local target=$1 force=$2 current main deps
 
   [[ $EUID -eq 0 ]] || die "run with sudo, or use --check"
   [[ -z $(git -C "$CHECKOUT" status --porcelain) ]] || die "$CHECKOUT has local changes"
@@ -160,52 +219,38 @@ deploy() {
     die "deploy of $target failed; $current is checked out and the services were not restarted"
   fi
   if ! imports_ok; then
-    say "The new code does not import for a service account."
+    say "The new code, or the live review policy with it, does not load for a service account."
     restore "$current" "$deps"
     die "deploy of $target failed; $current is checked out and the services were not restarted"
   fi
 
-  for service in "${SERVICES[@]}"; do
-    before+=("$(service_pid "$service")")
-  done
-  restarted=$(date +%s)
-  for service in "${SERVICES[@]}"; do
-    launchctl kickstart -k "system/org.spot64.bot.$service"
-  done
-  for waited in $(seq 1 30); do
-    nc -z 127.0.0.1 "${PORTS[0]}" 2>/dev/null && nc -z 127.0.0.1 "${PORTS[1]}" 2>/dev/null && break
-    sleep 1
-  done
-
+  restart "${SERVICES[@]}"
   [[ $(git -C "$CHECKOUT" rev-parse HEAD) == "$target" ]] || die "checkout is not at $target"
-  for index in "${!SERVICES[@]}"; do
-    service=${SERVICES[index]}
-    pid=$(service_pid "$service")
-    seconds=$(running_seconds "$service")
-    if [[ -z $pid || $pid == "${before[index]}" || -z $seconds ]] \
-      || ((seconds > $(date +%s) - restarted + 2)); then
-      die "$service did not restart (pid ${pid:-none}, before ${before[index]:-none}, waited ${waited}s)"
-    fi
-  done
   say "Deployed $target; proxy and serve restarted."
   health || die "a service check failed after the restart"
   say "Update DEPLOY_SHA in spot64bot-golive/golive.env if you keep that record."
 }
 
 main() {
-  local target="" force=no
+  local target="" force=no policy=""
   while (($#)); do
     case $1 in
       --check) check; return ;;
       --force) force=yes ;;
-      -h | --help) sed -n '2,12p' "$0"; return ;;
+      --policy) policy=${2:?give a policy version}; shift ;;
+      -h | --help) sed -n '2,15p' "$0"; return ;;
       -*) die "unknown option $1" ;;
       *) [[ -z $target ]] || die "give at most one commit"; target=$1 ;;
     esac
     shift
   done
   [[ -d $CHECKOUT/.git ]] || die "no deployed checkout at $CHECKOUT"
-  deploy "$target" "$force"
+  if [[ -n $policy ]]; then
+    [[ -z $target && $force == no ]] || die "--policy does not take a commit or --force"
+    use_policy "$policy"
+  else
+    deploy "$target" "$force"
+  fi
 }
 
 main "$@"

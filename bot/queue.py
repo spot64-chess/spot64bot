@@ -113,6 +113,10 @@ class Queue:
                     severity TEXT NOT NULL, text TEXT NOT NULL, source TEXT NOT NULL,
                     created REAL NOT NULL);
             """)
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(reviews)")}
+            if "policy" not in columns:
+                db.execute("ALTER TABLE reviews ADD COLUMN policy TEXT")
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:

@@ -181,6 +181,7 @@ def test_findings_are_followed_from_review_to_merge(fixture: Fixture) -> None:
     (finding,) = last["findings"]
     assert finding["open_at_merge"] is True and finding["dispute"] == dispute
     assert finding["changed"] is None and last["merged"] is True
+    assert last["policy"] == fixture.worker.review_policy.label
     assert last["procedure"] == BASE and last["base"] == fixture.base
     assert not fixture.queue.status()["failures"][1:]
 
@@ -192,6 +193,33 @@ def test_force_push_that_loses_the_old_commit_is_marked(fixture: Fixture) -> Non
         db.execute("UPDATE reviews SET head=?", (OLD,))
     fixture.review(fixture.commit(sample="again\n"), verdict())
     assert fixture.reviews()[0]["findings"][0]["changed"] == "unavailable"
+
+
+def test_a_finding_on_a_deleted_file_is_located(fixture: Fixture) -> None:
+    (fixture.work / "other").unlink()
+    fixture.review(
+        fixture.commit(), verdict("changes_required", blocker=["other:1: used"]), "opened"
+    )
+    fixture.review(fixture.commit(other="x\n"), verdict())
+    (finding,) = fixture.reviews()[0]["findings"]
+    assert (finding["path"], finding["line"], finding["changed"]) == ("other", 1, "lines")
+
+
+def test_findings_are_kept_when_the_status_fails_after_the_comment(
+    fixture: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unavailable(*args: object) -> None:
+        raise OSError("GitHub is down")
+
+    monkeypatch.setattr(fixture.gh, "status", unavailable)
+    head = fixture.commit(sample="changed\n")
+    fixture.review(head, verdict("changes_required", major=True), "opened")
+    dispute = fixture.gh.say("Mathews-Tom", "Dispute Major 1: intended")
+    fixture.close(head)
+    published, failed = fixture.reviews()
+    assert published["findings"][0]["dispute"] == dispute
+    assert published["findings"][0]["open_at_merge"] is True
+    assert (failed["verdict"], failed["detail"]) == ("error", "OSError")
 
 
 def test_unmerged_and_open_pull_requests_have_nothing_open_at_merge(fixture: Fixture) -> None:
@@ -257,7 +285,15 @@ def test_disputes_count_only_from_author_or_writers_for_the_latest_review(tmp_pa
     }
     for url in ("first", "second"):
         outcomes.published(
-            job, result, (), base=BASE, procedure=BASE, model="m", author_model="a", url=url
+            job,
+            result,
+            (),
+            base=BASE,
+            procedure=BASE,
+            policy="1",
+            model="m",
+            author_model="a",
+            url=url,
         )
     review = "## Spot64Bot review: CHANGES REQUIRED\n\nDispute Major 4: an example"
     thread = [
@@ -271,7 +307,7 @@ def test_disputes_count_only_from_author_or_writers_for_the_latest_review(tmp_pa
         posted("author", "> Dispute Major 1: quoted\nI dispute Major 1 in passing", "c"),
         posted("maintainer", "Dispute Major 3: wrong", "d", "MEMBER"),
         posted("author", "Dispute Major 9: no such finding", "e"),
-        # Its status failed after the comment, so this review was never recorded.
+        # Recording this review failed.
         posted(BOT, review, "unrecorded"),
         posted("author", "Dispute Major 1: about the newest review", "f"),
     ]

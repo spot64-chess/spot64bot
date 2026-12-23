@@ -1,0 +1,10 @@
+# Budgets of a review or fix session. The host's ceilings still apply on top.
+# "lines" are the pull request's added plus deleted lines.
+timeout_seconds = 1800
+timeout_per_1k_lines_seconds = 300
+max_cost_usd = 3.0
+max_cost_per_1k_lines_usd = 2.0
+
+# Characters of diff in the prompt of an internal review, in all and per file.
+prompt_diff_chars = 60000
+prompt_file_diff_chars = 8000

@@ -27,7 +27,7 @@ WRITERS = ("OWNER", "MEMBER", "COLLABORATOR")
 
 
 def location(text: str, files: Collection[str]) -> tuple[str | None, int | None, int | None]:
-    """The first file of the reviewed head that a finding names, and its lines."""
+    """The first file that a finding names, and its lines."""
     for match in LOCATION.finditer(text):
         path = match[1].rstrip(".")
         if path and path in files:
@@ -93,6 +93,7 @@ class Outcomes:
         *,
         base: str,
         procedure: str,
+        policy: str,
         model: str,
         author_model: str,
         url: str,
@@ -100,14 +101,15 @@ class Outcomes:
         names = frozenset(files)
         with self.connect() as db:
             review = db.execute(
-                "INSERT INTO reviews(repo,number,head,base,procedure,model,author_model,"
-                "verdict,url,created) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO reviews(repo,number,head,base,procedure,policy,model,author_model,"
+                "verdict,url,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     job.repo,
                     job.number,
                     job.head,
                     base,
                     procedure,
+                    policy,
                     model,
                     author_model,
                     result["verdict"],

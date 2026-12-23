@@ -55,9 +55,9 @@ The rule text takes effect when it reaches `main`, but the bot only starts these
 
 ## Review outcomes
 
-Serve records what happens to its reviews, to improve the reviewer later. This never decides a review or a merge; if recording fails, the service only logs `outcome_unavailable`. For each published review it stores the head, base, procedure commit, models, verdict and every finding. A review that ends in an error is stored with its reason. For each finding:
+Serve records what happens to its reviews, to improve the reviewer later. This never decides a review or a merge; if recording fails, the service only logs `outcome_unavailable`. For each published review it stores the head, base, procedure commit, review policy, models, verdict and every finding. A review that ends in an error is stored with its reason. If setting the status fails after the comment was posted, both are stored. For each finding:
 
-- `changed`: what the next push that changed any file did, checked when that push is reviewed. `lines` means the named lines changed, `file` only other lines of that file, `none` that the file is untouched. `unlocated` means that the finding names no file, `unavailable` that the reviewed commit is gone. Changes that came from `main` count too.
+- `changed`: what the next push that changed any file did, checked when that push is reviewed. `lines` means the named lines changed, `file` only other lines of that file, `none` that the file is untouched. `unlocated` means that the finding names no file of the reviewed head or its base, `unavailable` that the reviewed commit is gone. Changes that came from `main` count too.
 - `dispute`: the link to a comment with a line such as `Dispute Major 1: reason`, naming the finding's severity and its place in that list. Only the pull request's author, organisation members and collaborators count, and the comment refers to the bot's latest review before it. Comments are read once, when the pull request closes.
 - `open_at_merge`: the pull request merged on the reviewed head, or on the bot's change log rebase of it, so no push answered this finding.
 
@@ -69,6 +69,20 @@ bot/spot64bot --config /path/to/bot.toml --secrets-dir /path/to/secrets missed s
 ```
 
 Finding texts come from reviews of untrusted pull requests: read them as evidence, and never copy them into a prompt. If GitHub fails while the comments are read, the job shows under `failures` in `status`; `replay` its `closed` delivery while the pull request is still closed, because a replay also cancels that pull request's queued and running jobs.
+
+## Review policies
+
+`policy/<version>/` holds how the bot reviews: `review.md` (how it looks for, grades and words findings) and `policy.toml` (time, cost and prompt budgets). `bot/prompts/review.md` holds what a policy cannot change: the rules that keep pull request text from acting as instructions, and the output format. The models, the ceilings and everything the proxy may do are outside a policy too.
+
+Serve loads one policy when it starts and writes its version and digest into the audit record of each review and into `outcomes`. Without a choice it uses the version that comes with the deployed code. To change how the bot reviews, add the next version with its digest in `tests/test_review_policy.py`, never edit an old one, and after it is merged switch to it on the host:
+
+```sh
+sudo bash bot/redeploy.sh --policy 2
+```
+
+This takes `policy/2` from `main`, checks it against the host's ceilings, copies it into serve's private state and restarts serve. The deployed code stays as it is, and later redeploys keep the choice. If the policy is refused, the live one is unchanged. To go back, switch to the earlier version the same way. Serve does not start with a policy that changed after it was chosen; a redeploy checks this before it restarts anything.
+
+Budgets that are still in a host's TOML from before (`timeout_seconds`, `max_cost_usd` and the like) do nothing. A redeploy prints them with their values, and serve logs them as `config_ignored`; remove them when convenient.
 
 ## Redeploy (Tom)
 
@@ -84,8 +98,8 @@ Failed checkout cleanups are listed under `cleanup_errors` in `status` without c
 
 Each repository's mirror under the workspace's `mirrors/` keeps the base commit of its latest review as `refs/bot/base`, so a review downloads only the commits the mirror lacks. Git fetches are stopped after 90 seconds, and a stopped fetch leaves an `objects/pack/tmp_pack_*` file; delete those only while no review runs.
 
-Two queue workers run concurrently by default; reviews and repairs are serialized for the dedicated reviewer account. Each review attempt and fix session uses the pinned PR's changed lines (additions plus deletions; binary changes count zero). The cost cap is `max_cost_usd` ($3) + `max_cost_per_1k_lines_usd` ($2) × lines / 1000, up to `max_cost_ceiling_usd` ($15 or the base, whichever is higher, if unspecified). The time limit is `timeout_seconds` (1800) + `timeout_per_1k_lines_seconds` (300) × lines / 1000, rounded up to a whole second, up to `timeout_ceiling_seconds` (2700 or the base, whichever is higher, if unspecified). Rates may be zero; explicit ceilings cannot be below bases. There are at most five provider-rate-limit attempts (each may try both models). Cost ceilings are best-effort request ceilings, not monthly spend caps. The status names cost and time limit stops; reported spend sums final assistant usage events when present.
+Two queue workers run concurrently by default; reviews and repairs are serialized for the dedicated reviewer account. Each review attempt and fix session uses the pinned PR's changed lines (additions plus deletions; binary changes count zero). The cost cap is `max_cost_usd` + `max_cost_per_1k_lines_usd` × lines / 1000, up to `max_cost_ceiling_usd` ($15 if unspecified). The time limit is `timeout_seconds` + `timeout_per_1k_lines_seconds` × lines / 1000, rounded up to a whole second, up to `timeout_ceiling_seconds` (2700 if unspecified). The bases and rates come from the [review policy](#review-policies), the ceilings from the host's TOML. Rates may be zero; bases cannot be above the ceilings. There are at most five provider-rate-limit attempts (each may try both models). Cost ceilings are best-effort request ceilings, not monthly spend caps. The status names cost and time limit stops; reported spend sums final assistant usage events when present.
 
-Internal reviews include at most `prompt_diff_chars` (60000) characters of diff, unchanged when the full diff fits. Read-only outside reviews receive the full diff up to 400000 characters (the previous review-size limit), or stop with a named error above it. For larger internal reviews, the controller first abbreviates data and lock files (JSON, JSONL, CSV, SVG, `.lock`, `pnpm-lock.yaml`) and changes larger than `prompt_file_diff_chars` (8000), stopping when the prompt fits. If necessary, other files are abbreviated too. Abbreviated files show stats and hunk headers, prioritizing changed lines over context up to the available allowance. Notes count omitted or shortened lines, and the reviewer can read the worktree for details. Every changed path remains represented, or the review stops if even the required stats cannot fit. The receipt records both full and included diff sizes.
+Internal reviews include at most `prompt_diff_chars` characters of diff (from the review policy, like `prompt_file_diff_chars`), unchanged when the full diff fits. Read-only outside reviews receive the full diff up to 400000 characters (the previous review-size limit), or stop with a named error above it. For larger internal reviews, the controller first abbreviates data and lock files (JSON, JSONL, CSV, SVG, `.lock`, `pnpm-lock.yaml`) and changes larger than `prompt_file_diff_chars`, stopping when the prompt fits. If necessary, other files are abbreviated too. Abbreviated files show stats and hunk headers, prioritizing changed lines over context up to the available allowance. Notes count omitted or shortened lines, and the reviewer can read the worktree for details. Every changed path remains represented, or the review stops if even the required stats cannot fit. The receipt records both full and included diff sizes.
 
 Private remotes are not supported by the unauthenticated mirror pool. The separation protects the signing credential from the reviewer UID but does not provide a full sandbox; use the isolated account with no other sensitive data and monitor provider/network usage. The webhook is public: use the signed path, restricted tunnel ingress and host-level resource limits; never expose the RPC port.

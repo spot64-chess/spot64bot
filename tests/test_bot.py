@@ -47,6 +47,7 @@ from bot.review import (
     model_order,
     parse_verdict,
 )
+from bot.review_policy import BUNDLED, DEFAULT, ReviewPolicy, load
 from bot.service import Worker, webhook_handler, webhook_valid
 
 REPO = "spot64-chess/spot64"
@@ -66,8 +67,6 @@ def config(tmp_path: Path) -> Config:
         0,
         0,
         2,
-        10,
-        1,
         1,
         2,
         "spot64bot[bot]",
@@ -77,6 +76,11 @@ def config(tmp_path: Path) -> Config:
         "test",
         bound=frozenset({REPO, ORG}),
     )
+
+
+def limits(**changes: object) -> ReviewPolicy:
+    """The bundled review policy, with other budgets."""
+    return replace(load(BUNDLED / DEFAULT, config(Path("/unused"))), **changes)  # type: ignore[arg-type]
 
 
 def raw(head: str = HEAD, *, fork: bool = False, association: str = "OWNER") -> dict[str, object]:
@@ -1024,7 +1028,7 @@ def test_rate_limit_ignores_diff_and_tool_output(
             tmp_path,
             "fake diff: 429",
             lambda: False,
-            budget=review.review_budget(cfg, 0),
+            budget=review.review_budget(cfg, limits(), 0),
             outside=False,
         )
     output(
@@ -1044,7 +1048,7 @@ def test_rate_limit_ignores_diff_and_tool_output(
             tmp_path,
             "fixture",
             lambda: False,
-            budget=review.review_budget(cfg, 0),
+            budget=review.review_budget(cfg, limits(), 0),
             outside=False,
         )
 
@@ -1459,7 +1463,7 @@ def test_controller_git_ignores_reviewer_attributes_and_pointer(tmp_path: Path) 
     pr = Pull.from_api(REPO, item)
     trees = Worktrees(cfg)
     with trees.checkout(pr) as work:
-        diff = trees.diff(pr, work)
+        diff = trees.diff(pr, work, limits())
         assert "-one\n+two" in diff.prompt
         assert diff.changed_lines == 2
         assert diff.full_chars == len(diff.prompt)
@@ -1534,7 +1538,7 @@ def test_cleanup_failure_preserves_review_outcome_and_retries_leftover(
         "cost": (
             "error",
             "error",
-            "review stopped at the $1.00 cost cap ($1.20 spent; budget for 2 changed lines)",
+            "review stopped at the $3.00 cost cap ($1.20 spent; budget for 2 changed lines)",
         ),
         "rate": ("queued", None, "provider rate limited"),
         "cancel": ("cancelled", None, ""),
@@ -1786,7 +1790,7 @@ def test_invoke_stops_account_before_and_after_session(
                 work,
                 "fixture",
                 lambda: False,
-                budget=review.review_budget(cfg, 0),
+                budget=review.review_budget(cfg, limits(), 0),
                 outside=False,
             )
         )["verdict"]
@@ -2369,7 +2373,15 @@ def test_review_comment_keeps_findings_open_and_collapses_the_rest(verdict: str)
     }
     job = Job(1, REPO, 7, HEAD, "review", 1)
     body = comment(
-        job, "m/model", "unknown", BASE, result, {"linked_issues": []}, outside=True, owned=True
+        job,
+        "m/model",
+        "unknown",
+        BASE,
+        result,
+        {"linked_issues": []},
+        outside=True,
+        owned=True,
+        policy=limits(),
     )
     lines = body.splitlines()
     assert lines[0] == "## Spot64Bot review: " + ("CHANGES REQUIRED" if required else "PASS")
@@ -2397,14 +2409,22 @@ def test_review_comment_keeps_findings_open_and_collapses_the_rest(verdict: str)
     assert "Read-only outside-contributor review" in body
     assert "**Touches code-owner paths:** a code owner's approval is required" in body
     plain = comment(
-        job, "m/model", "unknown", BASE, result, {"linked_issues": []}, outside=False, owned=False
+        job,
+        "m/model",
+        "unknown",
+        BASE,
+        result,
+        {"linked_issues": []},
+        outside=False,
+        owned=False,
+        policy=limits(),
     )
     assert "code-owner paths" not in plain
     for title in ("Minor (2)", "Checked and fine (1)", "Checks run (1)", "Audit record"):
         assert f"<details><summary>{title}</summary>" in body
     assert "Limitations" not in body
     assert "@someone" not in body
-    assert f"Reviewed-head: {HEAD}\nVerdict: {verdict}" in body
+    assert f"Review-policy: {limits().label}\nReviewed-head: {HEAD}\nVerdict: {verdict}" in body
 
 
 @pytest.mark.parametrize(
@@ -2449,7 +2469,17 @@ def test_closed_issue_criteria_review(outcome: str, state: str, issue_repo: str,
         prompt_diff_chars=20,
     )
     assert not problems
-    body = comment(job, "m/model", "unknown", BASE, result, receipt, outside=False, owned=False)
+    body = comment(
+        job,
+        "m/model",
+        "unknown",
+        BASE,
+        result,
+        receipt,
+        outside=False,
+        owned=False,
+        policy=limits(),
+    )
     if outcome == "unmet":
         assert result["verdict"] == receipt["verdict"] == "changes_required"
         assert body.startswith("## Spot64Bot review: CHANGES REQUIRED")
@@ -2487,8 +2517,8 @@ def test_closed_issue_criteria_review(outcome: str, state: str, issue_repo: str,
 def test_review_budget_scales_with_changed_lines(
     tmp_path: Path, lines: int, cost: float, timeout: int
 ) -> None:
-    cfg = replace(config(tmp_path), max_cost=3, timeout=900)
-    budget = review.review_budget(cfg, lines)
+    policy = limits(timeout_seconds=900)
+    budget = review.review_budget(config(tmp_path), policy, lines)
     assert budget.cost == pytest.approx(cost)
     assert budget.timeout == timeout
     assert budget.changed_lines == lines
@@ -2497,16 +2527,13 @@ def test_review_budget_scales_with_changed_lines(
 @pytest.mark.parametrize(
     ("key", "value"),
     [
-        ("max_cost_per_1k_lines_usd", "-0.01"),
-        ("max_cost_ceiling_usd", "2.99"),
+        ("max_cost_ceiling_usd", "0"),
         ("max_cost_ceiling_usd", "nan"),
-        ("timeout_per_1k_lines_seconds", "-1"),
-        ("timeout_ceiling_seconds", "1799"),
-        ("prompt_diff_chars", "0"),
-        ("prompt_file_diff_chars", "-1"),
+        ("timeout_ceiling_seconds", "-1"),
+        ("timeout_ceiling_seconds", "2700.5"),
     ],
 )
-def test_invalid_review_budget_config(tmp_path: Path, key: str, value: str) -> None:
+def test_invalid_ceiling_config(tmp_path: Path, key: str, value: str) -> None:
     source = (Path(__file__).parents[1] / "bot/config.example.toml").read_text()
     source = "\n".join(line for line in source.splitlines() if not line.startswith(key + " ="))
     path = tmp_path / "config.toml"
@@ -2515,47 +2542,16 @@ def test_invalid_review_budget_config(tmp_path: Path, key: str, value: str) -> N
         Config.load(path)
 
 
-def test_budget_config_defaults_and_zero_rates(tmp_path: Path) -> None:
+def test_budgets_left_in_a_host_config_do_nothing_and_are_named(tmp_path: Path) -> None:
     source = (Path(__file__).parents[1] / "bot/config.example.toml").read_text()
-    keys = (
-        "max_cost_per_1k_lines_usd",
-        "max_cost_ceiling_usd",
-        "timeout_per_1k_lines_seconds",
-        "timeout_ceiling_seconds",
-        "prompt_diff_chars",
-        "prompt_file_diff_chars",
-    )
     path = tmp_path / "config.toml"
-    source = "\n".join(
-        line for line in source.splitlines() if not line.startswith(tuple(k + " =" for k in keys))
-    )
     path.write_text(source)
+    assert Config.load(path).retired == ()
+    path.write_text("timeout_seconds = 900\nmax_cost_usd = 99.0\n" + source)
     cfg = Config.load(path)
-    assert (cfg.max_cost_per_1k_lines_usd, cfg.max_cost_ceiling_usd) == (2, 15)
-    assert (cfg.timeout_per_1k_lines_seconds, cfg.timeout_ceiling_seconds) == (300, 2700)
-    assert (cfg.prompt_diff_chars, cfg.prompt_file_diff_chars) == (60_000, 8000)
-    path.write_text("max_cost_per_1k_lines_usd = 0.0\ntimeout_per_1k_lines_seconds = 0\n" + source)
-    cfg = Config.load(path)
-    budget = review.review_budget(cfg, 20_000)
+    assert cfg.retired == ("timeout_seconds = 900", "max_cost_usd = 99.0")
+    budget = review.review_budget(cfg, limits(), 0)
     assert (budget.cost, budget.timeout) == (3, 1800)
-
-
-def test_legacy_high_review_bases_get_compatible_default_ceilings(tmp_path: Path) -> None:
-    source = (Path(__file__).parents[1] / "bot/config.example.toml").read_text()
-    source = "\n".join(
-        line
-        for line in source.splitlines()
-        if not line.startswith(("max_cost_ceiling_usd =", "timeout_ceiling_seconds ="))
-    )
-    source = source.replace("max_cost_usd = 3.0", "max_cost_usd = 25.0")
-    source = source.replace("timeout_seconds = 1800", "timeout_seconds = 3600")
-    path = tmp_path / "config.toml"
-    path.write_text(source)
-    cfg = Config.load(path)
-    assert (cfg.max_cost, cfg.max_cost_ceiling_usd) == (25.0, 25.0)
-    assert (cfg.timeout, cfg.timeout_ceiling_seconds) == (3600, 3600)
-    budget = review.review_budget(cfg, 10_000)
-    assert (budget.cost, budget.timeout) == (25.0, 3600)
 
 
 def test_pinned_prompt_diff_keeps_small_changes_and_summarizes_large_files(tmp_path: Path) -> None:
@@ -2567,7 +2563,7 @@ def test_pinned_prompt_diff_keeps_small_changes_and_summarizes_large_files(tmp_p
     item["base"] = {"ref": "main", "sha": base}
     pr = Pull.from_api(REPO, item)
     full = trees.git(work, "diff", f"{base}...{head}")
-    small = trees.diff(pr, work)
+    small = trees.diff(pr, work, limits())
     assert small.prompt == full
     assert small.full_chars == len(full) and small.changed_lines == 2
 
@@ -2593,21 +2589,17 @@ def test_pinned_prompt_diff_keeps_small_changes_and_summarizes_large_files(tmp_p
     item["base"] = {"ref": "main", "sha": base}
     pr = Pull.from_api(REPO, item)
     full = trees.git(work, "diff", f"{base}...{head}")
-    untrimmed = Worktrees(replace(cfg, prompt_file_diff_chars=600)).diff(pr, work)
+    untrimmed = trees.diff(pr, work, limits(prompt_file_diff_chars=600))
     assert untrimmed.prompt == full and untrimmed.full_chars == len(full)
     assert untrimmed.changed_lines == 2 + len(data_paths) * 122 + 3 + 1
 
-    trimmed = Worktrees(replace(cfg, prompt_diff_chars=1600, prompt_file_diff_chars=600)).diff(
-        pr, work
-    )
+    trimmed = trees.diff(pr, work, limits(prompt_diff_chars=1600, prompt_file_diff_chars=600))
     assert len(trimmed.prompt) <= 1600 < len(full)
     assert trimmed.full_chars == len(full) and trimmed.changed_lines == untrimmed.changed_lines
     assert "Diff shortened" in trimmed.prompt and "x" * 1000 not in trimmed.prompt
     for name in (*data_paths, "large.py", "tiny.py", "binary.bin", "sample"):
         assert name in trimmed.prompt
-    stats_only = Worktrees(replace(cfg, prompt_diff_chars=600, prompt_file_diff_chars=600)).diff(
-        pr, work
-    )
+    stats_only = trees.diff(pr, work, limits(prompt_diff_chars=600, prompt_file_diff_chars=600))
     assert len(stats_only.prompt) <= 600
     assert "read/grep the full file in the worktree" in stats_only.prompt
     for name in (*data_paths, "large.py", "tiny.py", "binary.bin", "sample"):
@@ -2639,7 +2631,7 @@ def test_omp_cost_stop_sums_final_assistant_usage(
         f"print({transcript!r})\nsys.exit(3)\n"
     )
     exe.chmod(0o700)
-    cfg = replace(config(tmp_path), omp=str(exe), max_cost=3, timeout=900)
+    cfg = replace(config(tmp_path), omp=str(exe))
     recorded = []
     with pytest.raises(ReviewError) as exc:
         invoke(
@@ -2649,7 +2641,7 @@ def test_omp_cost_stop_sums_final_assistant_usage(
             "fixture",
             lambda: False,
             outside=False,
-            budget=review.review_budget(cfg, 3100),
+            budget=review.review_budget(cfg, limits(timeout_seconds=900), 3100),
             record=lambda out, err: recorded.append(out),
         )
     assert str(exc.value) == (
@@ -2675,8 +2667,8 @@ def test_omp_time_limit_stop(
     )
     exe.write_text("#!/usr/bin/env python3\n" + body)
     exe.chmod(0o700)
-    cfg = replace(config(tmp_path), omp=str(exe), timeout=1 if controller else 1500)
-    budget = review.review_budget(cfg, 0)
+    cfg = replace(config(tmp_path), omp=str(exe))
+    budget = review.review_budget(cfg, limits(timeout_seconds=1 if controller else 1500), 0)
     with pytest.raises(ReviewError, match=f"review stopped at the {budget.timeout:,} s time limit"):
         invoke(cfg, cfg.models[0], tmp_path, "fixture", lambda: False, outside=False, budget=budget)
 
@@ -2707,12 +2699,10 @@ def test_pinned_diff_handles_both_file_type_changes(tmp_path: Path) -> None:
     full = trees.git(work, "diff", f"{base}...{head}")
     assert full.count("diff --git a/regular.txt b/regular.txt") == 2
     assert full.count("diff --git a/link.txt b/link.txt") == 2
-    diff = trees.diff(pr, work)
+    diff = trees.diff(pr, work, limits())
     assert diff.prompt == full
     assert diff.full_chars == len(full) and diff.changed_lines == 5
-    trimmed = Worktrees(replace(cfg, prompt_diff_chars=350, prompt_file_diff_chars=220)).diff(
-        pr, work
-    )
+    trimmed = trees.diff(pr, work, limits(prompt_diff_chars=350, prompt_file_diff_chars=220))
     assert trimmed.changed_lines == 5 and trimmed.full_chars == len(full)
     assert "regular.txt | " in trimmed.prompt and "link.txt | " in trimmed.prompt
     assert "old name.txt" in trimmed.prompt and "new name.txt" in trimmed.prompt
@@ -2732,7 +2722,7 @@ def test_small_package_json_diff_is_not_shortened(tmp_path: Path) -> None:
     head = trees.git(work, "rev-parse", "HEAD").strip()
     item = raw(head, fork=True)
     item["base"] = {"ref": "main", "sha": base}
-    diff = trees.diff(Pull.from_api(REPO, item), work)
+    diff = trees.diff(Pull.from_api(REPO, item), work, limits())
     full = trees.git(work, "diff", f"{base}...{head}")
     assert diff.prompt == full
     assert '+  "private": true' in diff.prompt
@@ -2745,7 +2735,7 @@ def test_large_data_excerpt_keeps_changed_lines_and_counts_omissions(
 ) -> None:
     local_fixture(tmp_path)
     work = tmp_path / "repo"
-    trees = Worktrees(replace(config(tmp_path), prompt_diff_chars=400, prompt_file_diff_chars=400))
+    trees = Worktrees(config(tmp_path))
     data = work / "data.jsonl"
     context = '"context-' + "x" * 280 + '"\n'
     data.write_text(context * 8)
@@ -2759,7 +2749,7 @@ def test_large_data_excerpt_keeps_changed_lines_and_counts_omissions(
     item["base"] = {"ref": "main", "sha": base}
     pr = Pull.from_api(REPO, item)
     full = trees.git(work, "diff", f"{base}...{head}")
-    diff = trees.diff(pr, work)
+    diff = trees.diff(pr, work, limits(prompt_diff_chars=400, prompt_file_diff_chars=400))
     if outside:
         assert diff.prompt == full and diff.changed_lines == 1
         return
@@ -2785,7 +2775,7 @@ def test_agent_exit_in_last_poll_window_keeps_its_outcome(
     )
     exe.write_text("#!/usr/bin/env python3\n" + body)
     exe.chmod(0o700)
-    cfg = replace(config(tmp_path), omp=str(exe), timeout=1)
+    cfg = replace(config(tmp_path), omp=str(exe))
     process: subprocess.Popen[bytes] | None = None
     initial = True
 
@@ -2819,7 +2809,7 @@ def test_agent_exit_in_last_poll_window_keeps_its_outcome(
             "fixture",
             lambda: False,
             outside=False,
-            budget=review.review_budget(cfg, 0),
+            budget=review.review_budget(cfg, limits(timeout_seconds=1), 0),
         )
 
     if rate_limit:
@@ -2906,7 +2896,9 @@ def test_fix_stop_preserves_named_error_and_published_review(
     )
     job = queue.claim()
     assert job
-    Worker(cfg, queue, FakeClient(gh, cfg, head)).run_job(job)  # type: ignore[arg-type]
+    worker = Worker(cfg, queue, FakeClient(gh, cfg, head))  # type: ignore[arg-type]
+    worker.review_policy = limits(timeout_seconds=10, max_cost_usd=1)
+    worker.run_job(job)
     expected = (
         "fix stopped at the $1.00 cost cap ($1.20 spent; budget for 2 changed lines)"
         if stop == "cost"
@@ -2930,8 +2922,8 @@ def test_large_file_kept_whole_when_total_diff_fits(tmp_path: Path, outside: boo
     item = raw(head, fork=outside)
     item["base"] = {"ref": "main", "sha": base}
     full = trees.git(work, "diff", f"{base}...{head}")
-    assert cfg.prompt_file_diff_chars < len(full) <= cfg.prompt_diff_chars
-    diff = trees.diff(Pull.from_api(REPO, item), work)
+    assert limits().prompt_file_diff_chars < len(full) <= limits().prompt_diff_chars
+    diff = trees.diff(Pull.from_api(REPO, item), work, limits())
     assert diff.prompt == full and diff.full_chars == len(full)
     assert diff.changed_lines == 1
 
@@ -2944,7 +2936,7 @@ def test_internal_trimming_prefers_data_and_stops_when_prompt_fits(
 ) -> None:
     _, base = local_fixture(tmp_path)
     work = tmp_path / "repo"
-    trees = Worktrees(replace(config(tmp_path), prompt_diff_chars=cap))
+    trees = Worktrees(config(tmp_path))
     (work / "large.json").write_text("d" * data_size + "\n")
     (work / "source.py").write_text("s" * source_size + "\n")
     trees.git(work, "add", ".")
@@ -2953,7 +2945,7 @@ def test_internal_trimming_prefers_data_and_stops_when_prompt_fits(
     item = raw(head)
     item["base"] = {"ref": "main", "sha": base}
     full = trees.git(work, "diff", f"{base}...{head}")
-    diff = trees.diff(Pull.from_api(REPO, item), work)
+    diff = trees.diff(Pull.from_api(REPO, item), work, limits(prompt_diff_chars=cap))
     assert len(diff.prompt) <= cap < len(full)
     assert diff.full_chars == len(full) and diff.changed_lines == 2
     assert "large.json | " in diff.prompt and "Diff shortened" in diff.prompt
@@ -2975,15 +2967,15 @@ def test_outside_diff_uses_historical_size_limit(tmp_path: Path, size: int) -> N
     item["base"] = {"ref": "main", "sha": base}
     pr = Pull.from_api(REPO, item)
     full = trees.git(work, "diff", f"{base}...{head}")
-    assert len(full) > cfg.prompt_diff_chars
+    assert len(full) > limits().prompt_diff_chars
     if size <= 400_000:
         assert len(full) <= 400_000
-        diff = trees.diff(pr, work)
+        diff = trees.diff(pr, work, limits())
         assert diff.prompt == full and diff.full_chars == len(full) and diff.changed_lines == 1
     else:
         assert len(full) > 400_000
         with pytest.raises(ReviewError) as exc:
-            trees.diff(pr, work)
+            trees.diff(pr, work, limits())
         assert str(exc.value) == f"diff too large for a read-only review: {len(full):,} characters"
 
 
@@ -2999,9 +2991,10 @@ def test_internal_excerpt_fills_allowance_with_changed_lines(tmp_path: Path) -> 
     item = raw(head)
     item["base"] = {"ref": "main", "sha": base}
     full = trees.git(work, "diff", f"{base}...{head}")
-    diff = trees.diff(Pull.from_api(REPO, item), work)
-    assert diff.full_chars == len(full) > cfg.prompt_diff_chars
-    assert cfg.prompt_file_diff_chars - 20 <= len(diff.prompt) <= cfg.prompt_file_diff_chars
+    diff = trees.diff(Pull.from_api(REPO, item), work, limits())
+    assert diff.full_chars == len(full) > limits().prompt_diff_chars
+    allowance = limits().prompt_file_diff_chars
+    assert allowance - 20 <= len(diff.prompt) <= allowance
     assert diff.changed_lines == 2500
     original = full.splitlines()
     retained = set(diff.prompt.splitlines()).intersection(original)
@@ -3027,12 +3020,7 @@ def test_worker_reports_named_time_limit_status(
     )
     exe.write_text("#!/usr/bin/env python3\n" + body)
     exe.chmod(0o700)
-    cfg = replace(
-        config(tmp_path),
-        omp=str(exe),
-        timeout=1 if controller else 1500,
-        timeout_per_1k_lines_seconds=0,
-    )
+    cfg = replace(config(tmp_path), omp=str(exe))
     item = raw(head)
     item["base"] = {"ref": "main", "sha": base}
     gh = FakeGitHub(cfg, item)
@@ -3040,8 +3028,11 @@ def test_worker_reports_named_time_limit_status(
     queue.ingest("delivery", "pull_request", event(head), cfg.repositories)
     job = queue.claim()
     assert job
-    Worker(cfg, queue, FakeClient(gh, cfg, head)).run_job(job)  # type: ignore[arg-type]
-    expected = f"review stopped at the {cfg.timeout:,} s time limit"
+    seconds = 1 if controller else 1500
+    worker = Worker(cfg, queue, FakeClient(gh, cfg, head))  # type: ignore[arg-type]
+    worker.review_policy = limits(timeout_seconds=seconds, timeout_per_1k_lines_seconds=0)
+    worker.run_job(job)
+    expected = f"review stopped at the {seconds:,} s time limit"
     statuses = [data for path, data in gh.writes if "/statuses/" in path]
     assert len(statuses) == 1
     assert statuses[0]["state"] == "error" and statuses[0]["description"] == expected
@@ -3051,8 +3042,7 @@ def test_worker_reports_named_time_limit_status(
 def test_internal_excerpt_shares_allowance_between_trimmed_files(tmp_path: Path) -> None:
     _, base = local_fixture(tmp_path)
     work = tmp_path / "repo"
-    cfg = replace(config(tmp_path), prompt_diff_chars=15_000)
-    trees = Worktrees(cfg)
+    trees = Worktrees(config(tmp_path))
     for file in ("alpha", "beta", "gamma"):
         (work / f"{file}.py").write_text(
             "".join(f"{file} line {i:04d} " + "a" * 35 + "\n" for i in range(1000))
@@ -3062,7 +3052,7 @@ def test_internal_excerpt_shares_allowance_between_trimmed_files(tmp_path: Path)
     head = trees.git(work, "rev-parse", "HEAD").strip()
     item = raw(head)
     item["base"] = {"ref": "main", "sha": base}
-    diff = trees.diff(Pull.from_api(REPO, item), work)
+    diff = trees.diff(Pull.from_api(REPO, item), work, limits(prompt_diff_chars=15_000))
     assert diff.changed_lines == 3000
     assert 14_980 <= len(diff.prompt) <= 15_000 < diff.full_chars
     for file in ("alpha", "beta", "gamma"):
