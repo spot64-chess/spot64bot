@@ -559,6 +559,23 @@ def trim_diff(files: list[FileDiff], total: int, per_file: int) -> str:
     return prefix + "".join(selected)
 
 
+def linked_issues(
+    call: Callable[..., object], repo: str, number: int
+) -> dict[str, dict[str, object]]:
+    """The organisation's issues that a pull request closes, by URL."""
+    owner = repo.partition("/")[0].casefold()
+    issues: dict[str, dict[str, object]] = {}
+    for issue in objects(call("closing_issues", repo, number)):
+        issue_repo = str(object_dict(issue["repository"])["nameWithOwner"])
+        if issue_repo.partition("/")[0].casefold() != owner:
+            continue
+        issue_number = int(str(issue["number"]))
+        url = f"https://github.com/{issue_repo}/issues/{issue_number}"
+        if url not in issues:
+            issues[url] = object_dict(call("issue", issue_repo, issue_number))
+    return issues
+
+
 class Worktrees:
     def __init__(self, config: Config) -> None:
         self.config = config

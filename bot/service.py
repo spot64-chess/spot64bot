@@ -33,6 +33,7 @@ from .review import (
     build_receipt,
     comment,
     invoke,
+    linked_issues,
     model_order,
     parse_verdict,
     review_budget,
@@ -230,19 +231,8 @@ class Worker:
         )
         models = model_order(self.config.models, author_text)
         author_model = attributed_model(self.config.models, author_text)
-        issues = []
-        linked = set()
-        owner = job.repo.partition("/")[0].casefold()
-        for issue in objects(self.call(job, "closing_issues")):
-            repo = str(object_dict(issue["repository"])["nameWithOwner"])
-            if repo.partition("/")[0].casefold() != owner:
-                continue
-            number = int(str(issue["number"]))
-            url = f"https://github.com/{repo}/issues/{number}"
-            if url in linked:
-                continue
-            linked.add(url)
-            issues.append(self.client.call("issue", repo, number))
+        issues = linked_issues(self.client.call, job.repo, job.number)
+        linked = set(issues)
         obs = object_dict(self.call(job, "observations"))
         with self.worktrees.checkout(pr, lambda reason: self.cleanup_error(job, reason)) as work:
             self.observe(
@@ -254,7 +244,7 @@ class Worker:
             context: dict[str, object] = {
                 "pr": raw,
                 "commits": commits,
-                "linked_issues": issues,
+                "linked_issues": list(issues.values()),
                 "receipt_issue_urls": sorted(linked),
                 "observations": obs,
             }
