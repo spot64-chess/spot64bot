@@ -4,9 +4,9 @@ from typing import Any, cast
 
 import pytest
 
-from scripts.review_receipt import Inspection, inspect_receipt, main
+from bot.review_receipt import Inspection, inspect_receipt, main
 
-FIXTURE = Path(__file__).parents[1] / "fixtures" / "review_receipt_pr10.json"
+FIXTURE = Path(__file__).parent / "fixtures" / "review_receipt_pr10.json"
 REPOSITORY = "spot64-chess/.github"
 HEAD = "72af246a7ca7f9976889465c225ac764b2f1f4c9"
 ISSUE = "https://github.com/spot64-chess/.github/issues/9"

@@ -17,8 +17,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.review_receipt import inspect_receipt, unique_object
-
 from .config import Config, scrubbed_env
 from .isolation import (
     agent_command,
@@ -31,6 +29,7 @@ from .isolation import (
 from .policy import Pull, object_dict, objects
 from .queue import Job
 from .review_policy import ReviewPolicy
+from .review_receipt import inspect_receipt, unique_object
 
 PROMPTS = Path(__file__).parent / "prompts"
 OUTSIDE_DIFF_LIMIT = 400_000
