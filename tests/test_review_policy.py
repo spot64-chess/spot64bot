@@ -126,7 +126,7 @@ def test_a_chosen_policy_is_copied_and_used_by_the_next_worker(tmp_path: Path) -
 def test_a_version_never_changes_once_it_was_used(tmp_path: Path) -> None:
     cfg = config(tmp_path)
     chosen = use(version(tmp_path), cfg)
-    with pytest.raises(ValueError, match="add a new version"):
+    with pytest.raises(ValueError, match="differs from the copy"):
         use(version(tmp_path / "edited", review_md="Something else."), cfg)
     assert active(cfg) == chosen
     (tmp_path / "policy" / "2" / "review.md").write_text("Edited in place.")

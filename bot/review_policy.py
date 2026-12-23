@@ -121,7 +121,8 @@ def use(directory: Path, config: Config) -> ReviewPolicy:
     if target.exists():
         if load(target, config).digest != policy.digest:
             raise ValueError(
-                f"policy {policy.version} was already used with other content; add a new version"
+                f"policy {policy.version} differs from the copy in {target}. If its files were "
+                "edited, add a new version instead. If the copy was altered, delete it and retry."
             )
     else:
         with tempfile.TemporaryDirectory(dir=store) as temp:

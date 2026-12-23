@@ -1,7 +1,7 @@
 #!/bin/bash
 # Redeploy Spot64Bot on its host, then verify what is running.
 #
-#   sudo bash bot/redeploy.sh           deploy the current spot64-chess/.github main
+#   sudo bash bot/redeploy.sh           deploy the current spot64-chess/spot64bot main
 #   sudo bash bot/redeploy.sh <sha>     deploy a full commit SHA that is already on main
 #   sudo bash bot/redeploy.sh --force   restart even when that commit is already deployed
 #   sudo bash bot/redeploy.sh --policy <version>
@@ -166,7 +166,7 @@ use_policy() {
   git -C "$CHECKOUT" fetch --quiet origin main
   main=$(git -C "$CHECKOUT" rev-parse FETCH_HEAD)
   git -C "$CHECKOUT" cat-file -e "$main:policy/$version" 2>/dev/null \
-    || die "policy/$version is not on spot64-chess/.github main"
+    || die "policy/$version is not on spot64-chess/spot64bot main"
   bot_as_serve policy || say "The live review policy does not load."
   TEMP=$(mktemp -d "$ROOT/policy.XXXXXX")
   trap 'rm -rf "$TEMP"' EXIT
@@ -193,7 +193,7 @@ deploy() {
   else
     [[ $target =~ ^[0-9a-f]{40}$ ]] || die "give a full 40-character commit SHA"
     git -C "$CHECKOUT" merge-base --is-ancestor "$target" "$main" \
-      || die "$target is not on spot64-chess/.github main"
+      || die "$target is not on spot64-chess/spot64bot main"
   fi
   current=$(git -C "$CHECKOUT" rev-parse HEAD)
 

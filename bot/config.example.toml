@@ -1,5 +1,5 @@
 # Explicit public repositories only. The procedure repository must be included.
-repositories = ["spot64-chess/.github", "spot64-chess/spot64", "spot64-chess/website"]
+repositories = ["spot64-chess/.github", "spot64-chess/spot64", "spot64-chess/spot64bot", "spot64-chess/website"]
 trusted_authors = ["Mathews-Tom", "sydches"] # add verified agent logins here
 agent_authors = [] # add verified agent logins here too; never infer from association alone
 models = ["anthropic/claude-opus-5-5", "openai-codex/gpt-6.2-sol"]
@@ -35,6 +35,8 @@ machine_login = "" # separate maintainers-team machine account; required when en
 [binding."spot64-chess/.github"]
 bound = false
 [binding."spot64-chess/spot64"]
+bound = false
+[binding."spot64-chess/spot64bot"]
 bound = false
 [binding."spot64-chess/website"]
 bound = false
