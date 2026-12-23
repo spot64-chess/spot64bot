@@ -92,6 +92,21 @@ sudo bash bot/redeploy.sh --policy 2
 
 This takes `policy/2` from `main`, checks it against the host's ceilings, copies it into serve's private state and restarts serve. The deployed code stays as it is, and later redeploys keep the choice. If the policy is refused, the live one is unchanged. To go back, switch to the earlier version the same way. Serve does not start with a policy that changed after it was chosen; a redeploy checks this before it restarts anything.
 
+### Replay a policy before the switch
+
+A replay runs a policy version from `main` on pull requests that the bot has already reviewed, and prints a comparison:
+
+```sh
+sudo bash bot/redeploy.sh --replay 2 --limit-usd 20 'spot64-chess/spot64#618' 'spot64-chess/spot64#623' > replay.md
+```
+
+It posts nothing, records no outcome and leaves the live policy alone. Each pull request needs a finished review under [Review outcomes](#review-outcomes). The replay takes the first one and gives a new session the same head, base, model and review procedure, with the pull request and its issues shown as open and unreviewed. Their texts are the current ones, so an edit made after that review is visible to the replay.
+
+- **Spending limit:** a review starts only if its whole cost cap still fits in `--limit-usd`. A large pull request can have a cap of up to `max_cost_ceiling_usd`. A session that fails or reports no cost counts as its whole cap, and a failed one is paid for again when you repeat the command. One request that is already in flight can pass the cap of the last session.
+- **Live reviews go first:** a replay waits while any are queued or running. One that arrives during a replayed review waits until that review ends. Don't redeploy or switch the policy during a replay.
+- **Continuing:** finished reviews and their transcripts are kept in serve's private state under `replays/<policy>/`. The same command continues with the rest and doesn't pay for them twice. Delete a review's `.json` file there to repeat it.
+- **Reading the result:** the comparison says for each recorded finding whether the replay found something on the same lines, whether the next push changed those lines, and whether the author disputed it. It matches places, not meaning, and one run of a model varies, so a person decides. Use pull requests that were not used to write the policy.
+
 Budgets that are still in a host's TOML from before (`timeout_seconds`, `max_cost_usd` and the like) do nothing. A redeploy prints them with their values, and serve logs them as `config_ignored`; remove them when convenient.
 
 ## Redeploy (Tom)
@@ -108,7 +123,7 @@ Failed checkout cleanups are listed under `cleanup_errors` in `status` without c
 
 Each repository's mirror under the workspace's `mirrors/` keeps the base commit of its latest review as `refs/bot/base`, so a review downloads only the commits the mirror lacks. Git fetches are stopped after 90 seconds, and a stopped fetch leaves an `objects/pack/tmp_pack_*` file; delete those only while no review runs.
 
-Two queue workers run concurrently by default; reviews and repairs are serialized for the dedicated reviewer account. Each review attempt and fix session uses the pinned PR's changed lines (additions plus deletions; binary changes count zero). The cost cap is `max_cost_usd` + `max_cost_per_1k_lines_usd` × lines / 1000, up to `max_cost_ceiling_usd` ($15 if unspecified). The time limit is `timeout_seconds` + `timeout_per_1k_lines_seconds` × lines / 1000, rounded up to a whole second, up to `timeout_ceiling_seconds` (2700 if unspecified). The bases and rates come from the [review policy](#review-policies), the ceilings from the host's TOML. Rates may be zero; bases cannot be above the ceilings. There are at most five provider-rate-limit attempts (each may try both models). Cost ceilings are best-effort request ceilings, not monthly spend caps. The status names cost and time limit stops; reported spend sums final assistant usage events when present.
+Two queue workers run concurrently by default; reviews, repairs and [replays](#replay-a-policy-before-the-switch) are serialized for the dedicated reviewer account through `reviewer.lock` in serve's state. Each review attempt and fix session uses the pinned PR's changed lines (additions plus deletions; binary changes count zero). The cost cap is `max_cost_usd` + `max_cost_per_1k_lines_usd` × lines / 1000, up to `max_cost_ceiling_usd` ($15 if unspecified). The time limit is `timeout_seconds` + `timeout_per_1k_lines_seconds` × lines / 1000, rounded up to a whole second, up to `timeout_ceiling_seconds` (2700 if unspecified). The bases and rates come from the [review policy](#review-policies), the ceilings from the host's TOML. Rates may be zero; bases cannot be above the ceilings. There are at most five provider-rate-limit attempts (each may try both models). Cost ceilings are best-effort request ceilings, not monthly spend caps. The status names cost and time limit stops; reported spend sums final assistant usage events when present.
 
 Internal reviews include at most `prompt_diff_chars` characters of diff (from the review policy, like `prompt_file_diff_chars`), unchanged when the full diff fits. Read-only outside reviews receive the full diff up to 400000 characters (the previous review-size limit), or stop with a named error above it. For larger internal reviews, the controller first abbreviates data and lock files (JSON, JSONL, CSV, SVG, `.lock`, `pnpm-lock.yaml`) and changes larger than `prompt_file_diff_chars`, stopping when the prompt fits. If necessary, other files are abbreviated too. Abbreviated files show stats and hunk headers, prioritizing changed lines over context up to the available allowance. Notes count omitted or shortened lines, and the reviewer can read the worktree for details. Every changed path remains represented, or the review stops if even the required stats cannot fit. The receipt records both full and included diff sizes.
 
