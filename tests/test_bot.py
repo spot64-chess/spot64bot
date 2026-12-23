@@ -1802,10 +1802,11 @@ def test_invoke_stops_account_before_and_after_session(
 def test_reviewer_checkout_serializes_two_jobs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    trees = Worktrees(config(tmp_path))
+    # Serve and a replay are two processes, so they share only the state directory.
+    trees = {number: Worktrees(config(tmp_path)) for number in (1, 2)}
     a_entered, b_attempted, b_entered, release = (threading.Event() for _ in range(4))
 
-    def checkout(pr: Pull, report: object) -> Iterator[Path]:
+    def checkout(pr: Pull, report: object, fetch: str) -> Iterator[Path]:
         if pr.number == 1:
             a_entered.set()
             release.wait(5)
@@ -1813,13 +1814,14 @@ def test_reviewer_checkout_serializes_two_jobs(
             b_entered.set()
         yield tmp_path
 
-    monkeypatch.setattr(trees, "_checkout", checkout)
+    for each in trees.values():
+        monkeypatch.setattr(each, "_checkout", checkout)
     pr = Pull.from_api(REPO, raw())
 
     def run(number: int) -> None:
         if number == 2:
             b_attempted.set()
-        with trees.checkout(replace(pr, number=number)):
+        with trees[number].checkout(replace(pr, number=number)):
             pass
 
     first = threading.Thread(target=run, args=(1,))
