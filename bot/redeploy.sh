@@ -7,6 +7,9 @@
 #   sudo bash bot/redeploy.sh --policy <version>
 #                                       make policy/<version> on main the live review policy;
 #                                       the deployed code stays as it is
+#   sudo bash bot/redeploy.sh --replay <version> --limit-usd <amount> <repository#number>...
+#                                       try policy/<version> on main on reviewed pull requests
+#                                       and print a comparison; posts and changes nothing
 #   bash bot/redeploy.sh --check        report deployed vs main and service health; change nothing
 #
 # Paths and service labels follow the go-live layout in README.md. Running reviews
@@ -21,7 +24,10 @@ ROOT=/opt/spot64bot
 CHECKOUT=$ROOT/checkout
 PY=$ROOT/runtime/bin/python
 CONFIG=/var/spot64bot/_spot64serve/bot.toml
+SECRETS=/var/spot64bot/_spot64serve/secrets
+SERVE_PLIST=/Library/LaunchDaemons/org.spot64.bot.serve.plist
 TEMP=""
+MAIN=""
 SERVICES=(proxy serve)
 PORTS=(8766 8765)
 
@@ -160,26 +166,45 @@ restart() {
   done
 }
 
-use_policy() {
-  local version=$1 main
+# Extract policy/<version> of main to a folder that serve can read; sets TEMP and MAIN.
+fetch_policy() {
+  local version=$1
   [[ $EUID -eq 0 ]] || die "run with sudo"
   [[ $version =~ ^[1-9][0-9]{0,5}$ ]] || die "give a policy version, such as 2"
   [[ -d $CHECKOUT/policy ]] || die "the deployed code has no review policies; redeploy first"
   git -C "$CHECKOUT" fetch --quiet origin main
-  main=$(git -C "$CHECKOUT" rev-parse FETCH_HEAD)
-  git -C "$CHECKOUT" cat-file -e "$main:policy/$version" 2>/dev/null \
+  MAIN=$(git -C "$CHECKOUT" rev-parse FETCH_HEAD)
+  git -C "$CHECKOUT" cat-file -e "$MAIN:policy/$version" 2>/dev/null \
     || die "policy/$version is not on spot64-chess/spot64bot main"
-  bot_as_serve policy || say "The live review policy does not load."
   TEMP=$(mktemp -d "$ROOT/policy.XXXXXX")
   trap 'rm -rf "$TEMP"' EXIT
-  git -C "$CHECKOUT" archive "$main" "policy/$version" | tar -x -C "$TEMP"
+  git -C "$CHECKOUT" archive "$MAIN" "policy/$version" | tar -x -C "$TEMP"
   chmod -R go=rX "$TEMP"
+}
+
+replay_policy() {
+  local version=$1 path
+  shift
+  # The reviewer must find the same tools as in a live review, not the caller's.
+  path=$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:PATH' "$SERVE_PLIST") \
+    || die "cannot read serve's PATH from $SERVE_PLIST"
+  fetch_policy "$version"
+  (cd "$CHECKOUT" && sudo -H -u _spot64serve /usr/bin/env PATH="$path" "$PY" -m bot \
+    --config "$CONFIG" --secrets-dir "$SECRETS" \
+    replay-policy "$TEMP/policy/$version" "$@") \
+    || die "the replay did not finish; finished reviews are kept"
+}
+
+use_policy() {
+  local version=$1
+  fetch_policy "$version"
+  bot_as_serve policy || say "The live review policy does not load."
   # serve checks the policy against its limits and keeps its own copy.
   bot_as_serve use-policy "$TEMP/policy/$version" \
     || die "policy $version was refused; the live policy is unchanged"
   say "Policy $version is chosen; serve uses it from its next start."
   restart serve
-  say "Policy $version from $main is live; serve restarted."
+  say "Policy $version from $MAIN is live; serve restarted."
   health || die "a service check failed after the restart"
 }
 
@@ -235,12 +260,17 @@ deploy() {
 
 main() {
   local target="" force=no policy=""
+  if [[ ${1:-} == --replay ]]; then
+    shift
+    replay_policy "${1:?give a policy version}" "${@:2}"
+    return
+  fi
   while (($#)); do
     case $1 in
       --check) check; return ;;
       --force) force=yes ;;
       --policy) policy=${2:?give a policy version}; shift ;;
-      -h | --help) sed -n '2,15p' "$0"; return ;;
+      -h | --help) sed -n '2,18p' "$0"; return ;;
       -*) die "unknown option $1" ;;
       *) [[ -z $target ]] || die "give at most one commit"; target=$1 ;;
     esac

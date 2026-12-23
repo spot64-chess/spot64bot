@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import math
@@ -559,6 +560,23 @@ def trim_diff(files: list[FileDiff], total: int, per_file: int) -> str:
     return prefix + "".join(selected)
 
 
+def linked_issues(
+    call: Callable[..., object], repo: str, number: int
+) -> dict[str, dict[str, object]]:
+    """The organisation's issues that a pull request closes, by URL."""
+    owner = repo.partition("/")[0].casefold()
+    issues: dict[str, dict[str, object]] = {}
+    for issue in objects(call("closing_issues", repo, number)):
+        issue_repo = str(object_dict(issue["repository"])["nameWithOwner"])
+        if issue_repo.partition("/")[0].casefold() != owner:
+            continue
+        issue_number = int(str(issue["number"]))
+        url = f"https://github.com/{issue_repo}/issues/{issue_number}"
+        if url not in issues:
+            issues[url] = object_dict(call("issue", issue_repo, issue_number))
+    return issues
+
+
 class Worktrees:
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -566,7 +584,6 @@ class Worktrees:
             repo: threading.Lock() for repo in config.repositories
         }
         self.gitdirs: dict[Path, Path] = {}
-        self.review_lock = threading.Lock()
         self.git_home = config.state / "controller-git"
         self.git_home.mkdir(mode=0o700, exist_ok=True)
 
@@ -604,11 +621,19 @@ class Worktrees:
 
     @contextmanager
     def checkout(
-        self, pr: Pull, cleanup_error: Callable[[str], None] | None = None
+        self,
+        pr: Pull,
+        cleanup_error: Callable[[str], None] | None = None,
+        *,
+        fetch: str | None = None,
     ) -> Iterator[Path]:
+        """Check out the pull request; `fetch` names an old head instead of its live one."""
         report = cleanup_error or logging.getLogger(__name__).warning
-        with self.review_lock:
-            yield from self._checkout(pr, report)
+        # Cleanup kills every process of the reviewer account, so jobs of serve and
+        # of a replay, which is another process, must take turns.
+        with (self.config.state / "reviewer.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield from self._checkout(pr, report, fetch or f"refs/pull/{pr.number}/head")
 
     def _remove_job(
         self, mirror: Path, job_dir: Path, group: int | None, report: Callable[[str], None]
@@ -627,26 +652,41 @@ class Worktrees:
         except Exception as exc:
             report(f"{work}: {type(exc).__name__}")
 
-    def _checkout(self, pr: Pull, report: Callable[[str], None]) -> Iterator[Path]:
+    def _group(self) -> int | None:
+        return None if self.config.workspace is None else review_identity(self.config).pw_gid
+
+    def _mirror(self, repo: str, group: int | None) -> tuple[Path, str]:
+        """The repository's local mirror and the URL to fetch it from; hold its lock."""
+        root = self.config.work_root / "mirrors"
+        mirror = root / f"{repo.split('/')[1]}.git"
+        if group is not None:
+            shared_directory(root, group)
+        mirror.mkdir(parents=True, exist_ok=True)
+        if group is not None:
+            shared_directory(mirror, group)
+        if not (mirror / "HEAD").exists():
+            self.git(mirror, "init", "--bare")
+        return mirror, self.config.git_origin.rstrip("/") + "/" + repo + ".git"
+
+    def published(self, repo: str, commit: str, path: str) -> str:
+        """A file of an allowlisted public repository at a commit."""
+        with self.locks[repo]:
+            mirror, url = self._mirror(repo, self._group())
+            self.git(mirror, "fetch", "--no-tags", url, commit)
+            return self.git(mirror, "show", f"{commit}:{path}")
+
+    def _checkout(self, pr: Pull, report: Callable[[str], None], fetch: str) -> Iterator[Path]:
         name = pr.repo.split("/")[1]
         root = self.config.work_root
-        group = None
-        if self.config.workspace is not None:
-            group = review_identity(self.config).pw_gid
-            for name_part in ("mirrors", "worktrees"):
-                shared_directory(root / name_part, group)
-        mirror = root / "mirrors" / f"{name}.git"
+        group = self._group()
         work_parent = root / "worktrees"
+        if group is not None:
+            shared_directory(work_parent, group)
         work_parent.mkdir(parents=True, exist_ok=True)
         bundle = work_parent / f"{name}-{pr.number}-{pr.head}.bundle"
         with self.locks[pr.repo]:
-            mirror.mkdir(parents=True, exist_ok=True)
-            if group is not None:
-                shared_directory(mirror, group)
-            if not (mirror / "HEAD").exists():
-                self.git(mirror, "init", "--bare")
-            url = self.config.git_origin.rstrip("/") + "/" + pr.repo + ".git"
-            self.git(mirror, "fetch", "--no-tags", url, f"refs/pull/{pr.number}/head", pr.base_sha)
+            mirror, url = self._mirror(pr.repo, group)
+            self.git(mirror, "fetch", "--no-tags", url, fetch, pr.base_sha)
             if self.git(mirror, "rev-parse", "FETCH_HEAD").strip() != pr.head:
                 raise Cancelled
             # A fetch offers only refs as known history, so without one every
