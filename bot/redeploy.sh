@@ -9,7 +9,7 @@
 #                                       the deployed code stays as it is
 #   bash bot/redeploy.sh --check        report deployed vs main and service health; change nothing
 #
-# Paths and service labels follow the go-live layout in bot/README.md. Running reviews
+# Paths and service labels follow the go-live layout in README.md. Running reviews
 # are put back in the queue when serve restarts, so a redeploy does not lose them.
 # The whole script runs from main() at the end: bash reads it completely first, so the
 # checkout below can replace this file while it runs.
