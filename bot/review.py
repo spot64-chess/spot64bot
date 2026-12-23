@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
 from .config import Config, scrubbed_env
 from .isolation import (
@@ -47,6 +48,9 @@ SECTIONS = (
 REQUIRED = SECTIONS[:3]
 VERDICTS = ("pass", "changes_required")
 RATE_LIMIT = re.compile(r"\b429\b|rate.limit|quota exceeded|usage limit|resource_exhausted", re.I)
+
+
+TOOL_PROGRESS = b'{"type":"tool_execution_update",'
 
 
 class RateLimited(Exception):
@@ -209,6 +213,23 @@ def response_spend(output: str) -> float | None:
     return spend
 
 
+def copy_session(source: IO[bytes], out: IO[bytes]) -> None:
+    """Copy a session's JSON lines, without the progress of running tools.
+
+    Each progress line repeats the tool's whole output so far, so one command that
+    prints a lot would reach the output limit. Its result follows in one later line.
+    """
+    # Closing the pipe on an error ends the session instead of blocking it.
+    with source:
+        starts_line = keep = True
+        while piece := source.readline(65_536):
+            if starts_line:
+                keep = not piece.startswith(TOOL_PROGRESS)
+            if keep:
+                out.write(piece)
+            starts_line = piece.endswith(b"\n")
+
+
 def invoke(
     config: Config,
     model: str,
@@ -276,10 +297,13 @@ def invoke(
                 agent_command(config, [*args, "@" + str(file)]),
                 cwd=work,
                 env=scrubbed_env(config.agent_home),
-                stdout=out,
+                stdout=subprocess.PIPE,
                 stderr=err,
                 start_new_session=True,
             )
+            assert proc.stdout is not None
+            reader = threading.Thread(target=copy_session, args=(proc.stdout, out), daemon=True)
+            reader.start()
             try:
                 deadline = time.monotonic() + budget.timeout
                 while proc.poll() is None:
@@ -310,6 +334,10 @@ def invoke(
                         os.killpg(proc.pid, signal.SIGTERM)
                     except ProcessLookupError:
                         pass
+                # Every process that can write to the pipe has been stopped.
+                reader.join(timeout=10)
+                if reader.is_alive():
+                    raise RuntimeError("session output did not end")
                 out.seek(0)
                 err.seek(0)
                 raw_output = out.read(20_000_001)
