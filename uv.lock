@@ -89,7 +89,7 @@ wheels = [
 ]
 
 [[package]]
-name = "spot64-org"
+name = "spot64bot"
 version = "0.0.0"
 source = { virtual = "." }
 
