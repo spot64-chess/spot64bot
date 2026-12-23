@@ -139,7 +139,9 @@ def test_replay_shows_the_reviewer_the_first_review_and_not_how_it_ended(merged:
         "| Findings whose lines the next push changed | 1 | 1 found on the same lines |" in report
     )
     assert "Recorded blocker 1 (same lines; next push: lines): sample:2: wrong" in report
-    assert "**Only in the replay**, blocker 2: other:1: a new one" in report
+    # Both sides' texts are shown, because the same place can hold another finding.
+    assert "Replay blocker 1 (same lines): sample:1-3: still wrong" in report
+    assert "Replay blocker 2 (**only in the replay**): other:1: a new one" in report
     assert "This run spent $0.50 of $10.00." in report
     # It posts nothing and leaves the recorded outcomes alone.
     assert not merged.fixture.gh.writes

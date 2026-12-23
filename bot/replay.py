@@ -204,6 +204,12 @@ class Replay:
             # A live review may have come in and now wait for the reviewer account.
             if self.queue.reviews_waiting():
                 raise LiveReview
+            print(
+                f"{repo}#{number}: started, up to ${budget.cost:.2f} "
+                f"and {budget.timeout // 60} minutes",
+                file=sys.stderr,
+                flush=True,
+            )
             started = time.monotonic()
             finished = False
             try:
@@ -420,12 +426,14 @@ def comparison(
                 f"- Recorded {finding['severity']} {finding['position']} "
                 f"({'; '.join(notes)}): {plain(finding['text'])}"
             )
-        lines += [
-            f"- **Only in the replay**, {finding['severity']} {finding['position']}: "
-            f"{plain(finding['text'])}"
-            for finding in ours
-            if match(finding, theirs) != "same lines"
-        ]
+        for finding in ours:
+            place = match(finding, theirs)
+            if place != "same lines":
+                place = "**only in the replay**"
+            lines.append(
+                f"- Replay {finding['severity']} {finding['position']} ({place}): "
+                f"{plain(finding['text'])}"
+            )
         lines += [
             f"- Missed by the recorded review, {item['severity']}: {plain(item['text'])} "
             f"({plain(item['source'])})"
