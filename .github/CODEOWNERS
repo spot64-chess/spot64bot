@@ -1,0 +1,4 @@
+# Only Tom approves changes here: this service reviews and merges pull requests in
+# the organisation (spot64-chess/.github, CONTRIBUTING.md, "Changing the rules").
+# That includes policy/, so the bot never merges changes to its own instructions.
+*                                   @Mathews-Tom
