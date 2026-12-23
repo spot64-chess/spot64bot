@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -217,6 +219,11 @@ def test_a_rate_limit_ends_the_run(merged: Merged) -> None:
     assert len(merged.prompts) == 1 and "rate limit was reached" in report
 
 
+def replace_sleep(monkeypatch: pytest.MonkeyPatch, sleep: Callable[[float], None]) -> None:
+    """Only for the replay: `subprocess` also sleeps while it waits for Git."""
+    monkeypatch.setattr("bot.replay.time", SimpleNamespace(sleep=sleep, monotonic=time.monotonic))
+
+
 def test_live_reviews_go_first(merged: Merged, monkeypatch: pytest.MonkeyPatch) -> None:
     queue = merged.fixture.queue
     queue.ingest("live", "pull_request", event(HEAD), merged.fixture.cfg.repositories)
@@ -229,7 +236,7 @@ def test_live_reviews_go_first(merged: Merged, monkeypatch: pytest.MonkeyPatch) 
         waited.set()
         queue.finish(job, "done")
 
-    monkeypatch.setattr("bot.replay.time.sleep", sleep)
+    replace_sleep(monkeypatch, sleep)
     merged.session(verdict(receipt=receipt()))
     merged.replay()
     assert waited.is_set() and len(merged.prompts) == 1
@@ -242,7 +249,7 @@ def test_a_live_review_that_arrives_while_the_replay_prepares_goes_first(
     answers = iter([False, True, True, False, False])
     monkeypatch.setattr(queue, "reviews_waiting", lambda: next(answers))
     slept: list[float] = []
-    monkeypatch.setattr("bot.replay.time.sleep", slept.append)
+    replace_sleep(monkeypatch, slept.append)
     merged.session(verdict(receipt=receipt()))
     assert "1 of 1 reviews replayed" in merged.replay()
     assert slept and len(merged.prompts) == 1
