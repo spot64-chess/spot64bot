@@ -96,6 +96,22 @@ class Queue:
                 CREATE TABLE IF NOT EXISTS cleanup_errors(
                     id INTEGER PRIMARY KEY, job_id INTEGER, attempt INTEGER,
                     detail TEXT, created REAL);
+                CREATE TABLE IF NOT EXISTS reviews(
+                    id INTEGER PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL,
+                    head TEXT NOT NULL, carried_head TEXT, base TEXT, procedure TEXT,
+                    model TEXT, author_model TEXT, verdict TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '', url TEXT, created REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS findings(
+                    id INTEGER PRIMARY KEY, review_id INTEGER NOT NULL, severity TEXT NOT NULL,
+                    position INTEGER NOT NULL, text TEXT NOT NULL, path TEXT, line INTEGER,
+                    line_end INTEGER, changed TEXT, changed_head TEXT, dispute TEXT);
+                CREATE TABLE IF NOT EXISTS closures(
+                    repo TEXT, number INTEGER, head TEXT NOT NULL, merged INTEGER NOT NULL,
+                    created REAL NOT NULL, PRIMARY KEY(repo,number));
+                CREATE TABLE IF NOT EXISTS missed(
+                    id INTEGER PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL,
+                    severity TEXT NOT NULL, text TEXT NOT NULL, source TEXT NOT NULL,
+                    created REAL NOT NULL);
             """)
 
     @contextmanager
@@ -250,6 +266,17 @@ class Queue:
                     "INSERT OR IGNORE INTO jobs(repo,number,head,kind) VALUES(?,?,?,?)",
                     (repo, number, head, kind),
                 )
+                if event == "pull_request" and data.get("action") == "closed":
+                    if not replay:
+                        merged = object_dict(data["pull_request"]).get("merged") is True
+                        db.execute(
+                            "INSERT OR REPLACE INTO closures VALUES(?,?,?,?,?)",
+                            (repo, number, head, merged, time.time()),
+                        )
+                    db.execute(
+                        "INSERT INTO jobs(repo,number,head,kind) VALUES(?,?,?,'outcome')",
+                        (repo, number, head),
+                    )
         return True
 
     @staticmethod
@@ -339,7 +366,8 @@ class Queue:
                 "SELECT * FROM jobs j WHERE state='queued' AND due<=? AND NOT EXISTS "
                 "(SELECT 1 FROM jobs k WHERE k.repo=j.repo AND k.number=j.number "
                 "AND k.state='running' AND k.kind=j.kind AND k.head=j.head) "
-                "ORDER BY id LIMIT 1",
+                # Recording outcomes never holds up a review or a merge.
+                "ORDER BY kind='outcome', id LIMIT 1",
                 (time.time(),),
             ).fetchone()
             if row is None:

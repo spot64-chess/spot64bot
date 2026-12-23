@@ -27,6 +27,7 @@ from .approvals import approval_reasons, model_evidence
 from .changelog import RebaseGit, Refused
 from .config import Config, scrubbed_env
 from .github import GitHub, NoRedirect
+from .outcomes import disputes
 from .policy import Pull, decide, object_dict
 
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -52,6 +53,7 @@ READS = frozenset(
         "procedure",
         "files",
         "commits",
+        "disputes",
         "issue",
         "closing_issues",
         "audit_tail",
@@ -382,6 +384,12 @@ class Proxy:
             return obs
         if op in ("files", "commits"):
             return self.github.pages(repo, f"pulls/{number}/{op}")
+        if op == "disputes":
+            return disputes(
+                self.github.pages(repo, f"issues/{number}/comments"),
+                pr.author,
+                self.config.app_login,
+            )
         if not SHA.fullmatch(head):
             raise PermissionError("invalid reviewed head")
         self.audit.record(op, repo, number, head, "attempt")

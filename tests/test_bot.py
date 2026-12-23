@@ -3621,6 +3621,8 @@ def test_landing_does_not_rearm_or_merge_a_held_pull_request(tmp_path: Path) -> 
     held = queue.claim()
     assert held is not None and held.head == head
     worker.run_job(held)
+    recording = queue.claim()
+    assert recording is not None and recording.kind == "outcome"
     assert queue.claim() is None and not queue.status()["failures"]
     assert not github.writes
     assert rebase_git(origin, "rev-parse", HEAD_BRANCH) == head

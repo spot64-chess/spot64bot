@@ -10,6 +10,7 @@ import signal
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import FrameType
 from typing import Any
@@ -17,6 +18,7 @@ from typing import Any
 from .approvals import approval_reasons
 from .config import Config
 from .isolation import review_identity
+from .outcomes import Outcomes
 from .policy import Pull, decide, object_dict, objects
 from .proxy import SHA, Client
 from .queue import Job, Queue, base_changed
@@ -60,6 +62,7 @@ class Worker:
     def __init__(self, config: Config, queue: Queue, client: Client) -> None:
         self.config, self.queue, self.client = config, queue, client
         self.worktrees = Worktrees(config)
+        self.outcomes = Outcomes(queue)
         self.stop = threading.Event()
 
     def cancelled(self, job: Job) -> bool:
@@ -191,6 +194,13 @@ class Worker:
         except sqlite3.Error as exc:
             log("cleanup_error_record_failed", job=job.id, reason=type(exc).__name__)
 
+    def observe(self, job: Job, record: Callable[[], None]) -> None:
+        """Outcome data never decides a review, so a failure to record it is only logged."""
+        try:
+            record()
+        except Exception as exc:
+            log("outcome_unavailable", job=job.id, reason=type(exc).__name__)
+
     def require_current(self, job: Job, base: str | None = None) -> Pull:
         """Cancel unless the PR is still open at this head and, when given, on this base."""
         if self.cancelled(job):
@@ -232,6 +242,10 @@ class Worker:
             issues.append(self.client.call("issue", repo, number))
         obs = object_dict(self.call(job, "observations"))
         with self.worktrees.checkout(pr, lambda reason: self.cleanup_error(job, reason)) as work:
+            self.observe(
+                job,
+                lambda: self.outcomes.pushed(job, lambda *args: self.worktrees.output(work, *args)),
+            )
             diff = self.worktrees.diff(pr, work)
             budget = review_budget(self.config, diff.changed_lines)
             context: dict[str, object] = {
@@ -302,6 +316,21 @@ class Worker:
                 review_base=pr.base_sha,
                 procedure=procedure["commit"],
             )
+            self.observe(
+                job,
+                lambda: self.outcomes.published(
+                    job,
+                    result,
+                    self.worktrees.output(work, "ls-tree", "-r", "-z", "--name-only", job.head)
+                    .decode(errors="replace")
+                    .split("\0"),
+                    base=pr.base_sha,
+                    procedure=str(procedure["commit"]),
+                    model=model,
+                    author_model=author_model,
+                    url=url,
+                ),
+            )
             try:
                 self.policy(job, request_owners=True)
                 if (
@@ -366,9 +395,12 @@ class Worker:
                         return
                     carried = False
                 if carried is True:
+                    self.observe(job, lambda: self.outcomes.carried(job))
                     self.policy(job)
                 else:
                     self.queue.restart_review(job.repo, job.number, job.head)
+            elif job.kind == "outcome":
+                self.outcomes.disputed(job, objects(self.call(job, "disputes")))
             else:
                 self.policy(job)
             self.queue.finish(job, "done")
@@ -402,6 +434,7 @@ class Worker:
             log("job_cancelled", job=job.id, reason=reason)
             return
         if job.kind == "review":
+            self.observe(job, lambda: self.outcomes.failed(job, reason))
             try:
                 self.require_current(job)
                 self.call(job, "status", state="error", description=reason[:140], url="")

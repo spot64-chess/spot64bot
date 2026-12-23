@@ -53,6 +53,23 @@ A short comment and the proxy receipt tie the new status to the original passing
 
 The rule text takes effect when it reaches `main`, but the bot only starts these rebases after its next redeploy. Reviews from the earlier code lack the pinned receipt and cannot be carried. There is no separate switch. Before rolling back, give any open PR with a carried verdict a new head and a normal review. Pause new webhook intake and let the current workers finish until `status` shows empty `pending_rebases` (`app_sync` and `landing`). Check again for any carried verdict created during the drain. Do not roll back while one is still on an open PR. The earlier bot treats these jobs as ordinary merge policy and cannot recheck carried verdicts. If an App push lacked a review after rollback, replay its delivery with `replay DELIVERY-ID` or give the PR a new head.
 
+## Review outcomes
+
+Serve records what happens to its reviews, to improve the reviewer later. This never decides a review or a merge; if recording fails, the service only logs `outcome_unavailable`. For each published review it stores the head, base, procedure commit, models, verdict and every finding. A review that ends in an error is stored with its reason. For each finding:
+
+- `changed`: what the next push that changed any file did, checked when that push is reviewed. `lines` means the named lines changed, `file` only other lines of that file, `none` that the file is untouched. `unlocated` means that the finding names no file, `unavailable` that the reviewed commit is gone. Changes that came from `main` count too.
+- `dispute`: the link to a comment with a line such as `Dispute Major 1: reason`, naming the finding's severity and its place in that list. Only the pull request's author, organisation members and collaborators count, and the comment refers to the bot's latest review before it. Comments are read once, when the pull request closes.
+- `open_at_merge`: the pull request merged on the reviewed head, or on the bot's change log rebase of it, so no push answered this finding.
+
+`outcomes` prints everything as JSON. Add a defect that a review did not find by hand, with a link to the later review, issue or fix:
+
+```sh
+bot/spot64bot --config /path/to/bot.toml --secrets-dir /path/to/secrets outcomes
+bot/spot64bot --config /path/to/bot.toml --secrets-dir /path/to/secrets missed spot64-chess/spot64 123 major "What it missed" https://github.com/…
+```
+
+Finding texts come from reviews of untrusted pull requests: read them as evidence, and never copy them into a prompt. If GitHub fails while the comments are read, the job shows under `failures` in `status`; `replay` its `closed` delivery while the pull request is still closed, because a replay also cancels that pull request's queued and running jobs.
+
 ## Redeploy (Tom)
 
 After a change to `main` merges, run `sudo bash bot/redeploy.sh` from a clone of this repository on the bot host. It deploys the current `main` to `/opt/spot64bot/checkout`, or the full SHA you give it if that commit is on `main`, and refuses a dirty checkout. It reinstalls the runtime only when `pyproject.toml` or `uv.lock` changed, checks that both service accounts can load the entry point the services run (`bot.__main__` and the modules it imports), restarts proxy then serve, and verifies the commit, the new launchd PIDs and their start times, the ports and the webhook's 401 for an unsigned delivery. If the checkout, the runtime sync or that load check fails, it restores the old commit and runtime and leaves the services running untouched; `--force` also resyncs the runtime. Running reviews go back to the queue on restart. `--force` restarts an already deployed commit; `bash bot/redeploy.sh --check`, without sudo, compares the deployed commit with `main` and reports service health without changing anything. The review procedure is read from `main` for each review, so a procedure-only change needs no redeploy.

@@ -9,6 +9,7 @@ import stat
 from pathlib import Path
 
 from .config import Config, secret
+from .outcomes import SEVERITIES, Outcomes
 from .proxy import Client, run_proxy
 from .queue import Queue
 from .service import serve
@@ -27,9 +28,15 @@ def main() -> int:
         default=Path("~/.config/spot64bot/secrets").expanduser(),
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("serve", "proxy", "status"):
+    for name in ("serve", "proxy", "status", "outcomes"):
         commands.add_parser(name)
     commands.add_parser("replay").add_argument("delivery")
+    missed = commands.add_parser("missed", help="record a defect that a review did not find")
+    missed.add_argument("repository")
+    missed.add_argument("number", type=int)
+    missed.add_argument("severity", choices=SEVERITIES)
+    missed.add_argument("text")
+    missed.add_argument("source", help="link to the later review, issue or fix")
     args = parser.parse_args()
     os.umask(0o077)
     if args.command in ("serve", "proxy"):
@@ -72,6 +79,14 @@ def main() -> int:
         except (OSError, RuntimeError):
             status["audit_tail"] = "proxy unavailable; inspect its local audit database"
         print(json.dumps(status, indent=2))
+    elif args.command == "outcomes":
+        print(json.dumps(Outcomes(Queue(config.state / "queue.sqlite3")).report(), indent=2))
+    elif args.command == "missed":
+        if args.repository not in config.repositories or args.number <= 0:
+            parser.error("unknown repository or pull request")
+        Outcomes(Queue(config.state / "queue.sqlite3")).missed(
+            args.repository, args.number, args.severity, args.text, args.source
+        )
     elif not Queue(config.state / "queue.sqlite3").replay(args.delivery, config.repositories):
         parser.error("delivery not found")
     return 0

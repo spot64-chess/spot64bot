@@ -570,6 +570,10 @@ class Worktrees:
         self.git_home.mkdir(mode=0o700, exist_ok=True)
 
     def git(self, cwd: Path, *args: str) -> str:
+        text = self.output(cwd, *args).decode()
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+
+    def output(self, cwd: Path, *args: str) -> bytes:
         gitdir = self.gitdirs.get(cwd)
         metadata = [] if gitdir is None else [f"--git-dir={gitdir}", f"--work-tree={cwd}"]
         result = subprocess.run(
@@ -593,7 +597,6 @@ class Worktrees:
             stderr=subprocess.DEVNULL,
             timeout=90,
             check=True,
-            text=True,
             umask=0o027 if self.config.workspace is not None else 0o077,
         )
         return result.stdout
@@ -955,6 +958,11 @@ def comment(
     for key in REQUIRED:
         if entries := items(key):
             parts += [f"### {titles[key]}", "\n".join(entries)]
+    if disputable := next((titles[key] for key in REQUIRED if items(key)), None):
+        parts.append(
+            f"To dispute a finding, comment `Dispute {disputable} 1: your reason`, naming its "
+            "severity and its place in that list. The verdict stays; a maintainer decides."
+        )
     for key in SECTIONS[len(REQUIRED) :]:
         if entries := items(key):
             parts += collapsed(f"{titles[key]} ({len(entries)})", "\n".join(entries))
