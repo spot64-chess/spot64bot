@@ -2608,6 +2608,70 @@ def test_pinned_prompt_diff_keeps_small_changes_and_summarizes_large_files(tmp_p
         assert f"{name} | " in stats_only.prompt
 
 
+def session_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, seconds: int = 60
+) -> str:
+    """What `invoke` records and returns for an agent that runs this Python code."""
+    monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
+    exe = tmp_path / "fake-omp"
+    exe.write_text(f"#!{sys.executable}\nimport json, os, subprocess, sys, time\n{script}")
+    exe.chmod(0o700)
+    cfg = replace(config(tmp_path), omp=str(exe))
+    recorded: list[str] = []
+    output = invoke(
+        cfg,
+        cfg.models[0],
+        tmp_path,
+        "fixture",
+        lambda: False,
+        budget=review.review_budget(cfg, limits(timeout_seconds=seconds), 0),
+        outside=False,
+        record=lambda out, err: recorded.append(out),
+    )
+    assert recorded == [output]
+    return output
+
+
+def test_progress_of_a_chatty_tool_does_not_reach_the_output_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """spot64#630: 62 updates of one command, each with its output so far."""
+    end = json.dumps({"type": "tool_execution_end", "result": "tool_execution_update"})
+    output = session_output(
+        tmp_path,
+        monkeypatch,
+        "for _ in range(62):\n"
+        "    print(json.dumps({'type': 'tool_execution_update', 'partialResult': 'x' * 400_000},"
+        " separators=(',', ':')), flush=True)\n"
+        f"print({end!r})\nprint({verdict()!r})\n",
+    )
+    assert output == f"{end}\n{verdict()}\n"
+
+
+def test_other_output_still_reaches_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ReviewError, match="session output limit"):
+        session_output(
+            tmp_path,
+            monkeypatch,
+            "for _ in range(60):\n    print('y' * 400_000, flush=True)\ntime.sleep(30)\n",
+        )
+
+
+def test_a_tool_left_running_does_not_hold_up_the_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = time.monotonic()
+    output = session_output(
+        tmp_path,
+        monkeypatch,
+        f"subprocess.Popen(['/bin/sleep', '40'])\nprint({verdict()!r})\n",
+    )
+    assert parse_verdict(output)["verdict"] == "pass"
+    assert time.monotonic() - started < 9
+
+
 def test_omp_cost_stop_sums_final_assistant_usage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2798,9 +2862,10 @@ def test_agent_exit_in_last_poll_window_keeps_its_outcome(
         assert process is not None
         process.wait(timeout=5)
 
-    monkeypatch.setattr(
-        review, "subprocess", SimpleNamespace(Popen=spawn, TimeoutExpired=subprocess.TimeoutExpired)
+    fake = SimpleNamespace(
+        Popen=spawn, PIPE=subprocess.PIPE, TimeoutExpired=subprocess.TimeoutExpired
     )
+    monkeypatch.setattr(review, "subprocess", fake)
     monkeypatch.setattr(review, "time", SimpleNamespace(monotonic=clock, sleep=finish))
 
     def run() -> str:
